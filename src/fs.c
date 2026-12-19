@@ -1017,6 +1017,14 @@ static int c_setattr(struct rq *q)
     struct stat st;
     if (stat(path, &st))
         return 0xFF;
+    mode_t m = st.st_mode & 07777;
+    if (fcb[9] & 0x80)
+        m &= ~(mode_t)0222;
+    else
+        m |= S_IWUSR | ((m & S_IRGRP) ? S_IWGRP : 0);
+    /* a read-only file takes no xattr: make it writable first */
+    if ((m & S_IWUSR) && m != (st.st_mode & 07777))
+        chmod(path, m);
     if (attr_set(path, attrs_from_name(fcb + 1)))
         logmsg(0, "%s: cannot store attributes: %s", path, strerror(errno));
     /* before the mode change: a read-only file takes no xattr */
@@ -1033,12 +1041,7 @@ static int c_setattr(struct rq *q)
                 logmsg(0, "%s: truncate failed: %s", path, strerror(errno));
         }
     }
-    mode_t m = st.st_mode & 07777;
-    if (fcb[9] & 0x80)
-        m &= ~(mode_t)0222;
-    else
-        m |= S_IWUSR | ((m & S_IRGRP) ? S_IWGRP : 0);
-    if (m != (st.st_mode & 07777))
+    if (!(m & S_IWUSR) && m != (st.st_mode & 07777))
         chmod(path, m);
     return 0;
 }
