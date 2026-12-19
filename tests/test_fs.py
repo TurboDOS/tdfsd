@@ -99,6 +99,8 @@ class FsTest(unittest.TestCase):
         with open(conf, "w") as f:
             f.write("listen = 127.0.0.1:%d\nsysdir = %s\ndrive A = %s\ndrive B = %s ro\n"
                     % (cls.port, cls.tmp, cls.a, cls.b))
+            cls.spool = os.path.join(cls.tmp, "spool")
+            f.write("spooldir = %s\nprinter C = cat > %s/piped.txt\n" % (cls.spool, cls.tmp))
         cls.log = open(os.path.join(cls.tmp, "tdfsd.log"), "w")
         cls.proc = subprocess.Popen([os.path.join(ROOT, "tdfsd"), "-c", conf, "-vv"], stderr=cls.log)
         for _ in range(50):
@@ -584,6 +586,113 @@ class FsTest(unittest.TestCase):
         self.call(16, fa, opr=1)
         self.call(16, fb, opr=2)
 
+    # ---- phase 4: printing -------------------------------------------
+
+    def jobs(self):
+        if not os.path.isdir(self.spool):
+            return []
+        return sorted(f for f in os.listdir(self.spool) if f.endswith(".prn"))
+
+    def wait_jobs(self, before, n=1):
+        for _ in range(50):
+            new = [f for f in self.jobs() if f not in before]
+            if len(new) >= n:
+                return new
+            time.sleep(0.05)
+        return [f for f in self.jobs() if f not in before]
+
+    def lst(self, dl, dh=0, data=b"", opr=1):
+        body = bytearray([0, 32, 0, dl, dh, 0, 0, 0x20]) + data.ljust(128, b"\0")
+        return self.p.request(P.message(fcd=0x10, body=body, opr=opr))
+
+    def test_list_out_job(self):
+        before = self.jobs()
+        self.assertEqual(self.lst(6, data=b"Hello ")[M_AL], 0)
+        self.assertEqual(self.lst(0)[M_AL], 0)  # flush
+        self.assertEqual(self.lst(7, data=b"world\r\n")[M_AL], 0)
+        self.assertEqual(self.lst(3, dh=1, data=b"BBB", opr=2)[M_AL], 0)  # printer B, other process
+        self.assertEqual(self.jobs(), before)  # nothing finished yet
+        self.assertEqual(self.lst(0xFF)[M_AL], 0)  # end of job
+        new = self.wait_jobs(before)
+        self.assertEqual(len(new), 1)
+        self.assertTrue(new[0].startswith("A-"))
+        with open(os.path.join(self.spool, new[0]), "rb") as f:
+            self.assertEqual(f.read(), b"Hello world\r\n")
+        # T0 of process 2 ends its printer B job
+        before = self.jobs()
+        self.p.request(P.message(fcd=0, body=bytearray([0, 0, 0, 0, 0, 0, 0, 0x20]), opr=2))
+        new = self.wait_jobs(before)
+        self.assertEqual(len(new), 1)
+        self.assertTrue(new[0].startswith("B-"))
+
+    def test_queue_file_and_delete(self):
+        text = b"".join(b"line %d\r\n" % i for i in range(30))
+        data = text + b"\x1a" * ((-len(text)) % 128)
+        self.host("-PRINTA.001", data)
+        f = fcb("-PRINTA.001")
+        f[14:16] = struct.pack("<H", 0x0101)  # S2/RC: the drive's owner
+        before = self.jobs()
+        body = bytearray([0, 30, 0, 0, 0, 0x80, 0, 0x20]) + f  # BL bit 7: delete
+        r = self.p.request(P.message(fcd=0x08, body=body))
+        self.assertEqual(r[M_AL], 0)
+        new = self.wait_jobs(before)
+        self.assertEqual(len(new), 1)
+        with open(os.path.join(self.spool, new[0]), "rb") as g:
+            self.assertEqual(g.read(), text)
+        self.assertFalse(os.path.exists(os.path.join(self.a, "-PRINTA.001")))
+        # not ours: S2/RC names another node
+        self.host("KEEP.TXT", b"x\r\n")
+        f = fcb("KEEP.TXT")
+        f[14:16] = struct.pack("<H", 0x0100)
+        body = bytearray([0, 30, 0, 0, 0, 0, 0, 0x20]) + f
+        self.assertEqual(self.p.request(P.message(fcd=0x08, body=body))[M_AL], 0xFF)
+        # queue C has a print command: the job is piped and removed
+        f = fcb("KEEP.TXT")
+        f[14:16] = struct.pack("<H", 0x0101)
+        body = bytearray([0, 30, 0, 0, 0, 0, 2, 0x20]) + f  # BH = queue C
+        self.assertEqual(self.p.request(P.message(fcd=0x08, body=body))[M_AL], 0)
+        piped = os.path.join(self.tmp, "piped.txt")
+        for _ in range(50):
+            if os.path.exists(piped) and os.path.getsize(piped) and not [j for j in self.jobs() if j.startswith("C-")]:
+                break
+            time.sleep(0.05)
+        with open(piped, "rb") as g:
+            self.assertEqual(g.read(), b"x\r\n")
+        self.assertEqual([j for j in self.jobs() if j.startswith("C-")], [])
+        self.assertTrue(os.path.exists(os.path.join(self.a, "KEEP.TXT")))
+
+    def test_despool_mode(self):
+        def t29(ch, dl, dh):
+            body = bytearray([0, 29, ch, dl, dh, 0, 0, 0x20])
+            r = self.p.request(P.message(fcd=0, body=body))
+            return r[M_AL], r[0x10], r[0x11]
+        self.assertEqual(t29(3, 0xFF, 0xFF), (0, 0, 4))  # printer D serves queue D
+        self.assertEqual(t29(3, 1, 2)[0], 0)  # suspend, serve queue B
+        self.assertEqual(t29(3, 0xFF, 0xFF), (0, 1, 2))
+        self.assertEqual(t29(3, 0, 4)[0], 0)
+        # queue E has no printer when printer E goes off line: held, then released
+        self.assertEqual(t29(4, 0xFF, 0)[0], 0)
+        self.host("HOLD.TXT", b"held\r\n")
+        f = fcb("HOLD.TXT")
+        f[14:16] = struct.pack("<H", 0x0101)
+        before = self.jobs()
+        body = bytearray([0, 30, 0, 0, 0, 0, 4, 0x20]) + f  # queue E
+        self.assertEqual(self.p.request(P.message(fcd=0x08, body=body))[M_AL], 0)
+        held = os.path.join(self.spool, "held")
+        self.assertEqual(len([x for x in os.listdir(held) if x.startswith("E-")]), 1)
+        self.assertEqual(self.jobs(), before)
+        self.assertEqual(t29(5, 0xFF, 5)[0], 0)  # printer F now serves queue E
+        new = self.wait_jobs(before)
+        self.assertEqual(len(new), 1)
+        self.assertTrue(new[0].startswith("F-"))
+        self.assertEqual(os.listdir(held), [])
+        t29(4, 0xFF, 5)
+        t29(5, 0xFF, 6)
+
+    def test_queue_validate_only(self):
+        f = fcb("????????.???")
+        body = bytearray([0, 30, 0, 0, 0, 0xFF, 0, 0x20]) + f  # BL = -1: check only
+        self.assertEqual(self.p.request(P.message(fcd=0x08, body=body))[M_AL], 0)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

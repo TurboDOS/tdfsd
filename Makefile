@@ -1,7 +1,7 @@
 CC ?= cc
 CFLAGS ?= -O2 -g -Wall -Wextra -Wno-unused-parameter -std=gnu11
 
-OBJS = src/tdfsd.o src/link.o src/msg.o src/fs.o
+OBJS = src/tdfsd.o src/link.o src/msg.o src/fs.o src/prt.o
 
 tdfsd: $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS)

@@ -98,7 +98,8 @@ CKTIN_::
 	XOR	AL,AL
 	OUT	DX,AL			; IER: polled
 	INC	DX
-	MOV	AL,=0x07		; FIFOs on and cleared
+	MOV	AL,=0xC7		; FIFOs on and cleared, RX trigger 14 (QEMU then
+					; hands over 14 bytes at a time, not 1)
 	OUT	DX,AL
 	ADD	DX,=2
 	MOV	AL,=0x03		; DTR, RTS

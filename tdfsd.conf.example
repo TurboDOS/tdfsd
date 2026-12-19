@@ -10,3 +10,12 @@ sysdrive = A                # system drive reported to booting slaves
 drive A = /srv/tdos/A
 drive B = /srv/tdos/B
 #drive C = /srv/tdos/C ro
+
+# Real serial lines (one TurboDOS machine each); "listen = none" turns TCP off.
+#tty = /dev/ttyS0 115200
+#tty = /dev/ttyUSB0 38400 rtscts
+
+# Printing: finished jobs land in spooldir; a printer command gets each job
+# on stdin, and the file is removed when the command exits 0.
+#spooldir = /srv/tdos/spool
+#printer A = lpr -P office

@@ -72,6 +72,15 @@ struct config {
     uint8_t sysdrive;     /* system drive reported to slaves (0 = A) */
     char drive[16][1024]; /* host directory per remote drive, "" = none */
     int drive_ro[16];     /* drive served read-only */
+    int no_listen;        /* listen = none: serial lines only */
+    int ntty;             /* serial lines (tty = /dev/ttyS0 115200 [rtscts]) */
+    struct {
+        char path[256];
+        int baud;
+        int rtscts;
+    } tty[8];
+    char spooldir[1024];  /* finished print jobs; default <sysdir>/spool */
+    char printer_cmd[16][1024]; /* command each job is piped into, "" = none */
 };
 
 extern struct config cfg;
@@ -145,6 +154,10 @@ const char *fn_name(int tfn, int fn);
 void fcb_text(const uint8_t *fcb, char *out, size_t n);
 
 /* fs.c */
+int prt_list_out(int link, const uint8_t *key, int printer, int dl, const uint8_t *data);
+void prt_session_end(int link, const uint8_t *key);
+int prt_queue_file(int queue, const char *path);
+int prt_despool(int printer, int dl, int dh, uint8_t *bl, uint8_t *bh);
 void fs_request(struct link *lk, uint8_t *msg, int len, uint64_t now);
 void fs_link_reset(struct link *lk);
 

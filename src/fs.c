@@ -187,6 +187,7 @@ static void close_own(const char *path, int link, const uint8_t *key)
 
 static void session_free(struct session *s)
 {
+    prt_session_end(s->link, s->key);
     for (int i = 0; i < NHANDLES; i++)
         if (handles[i].used && handles[i].link == s->link && !memcmp(handles[i].sess, s->key, 5))
             handle_close(&handles[i]);
@@ -1326,6 +1327,29 @@ static void put_word(uint8_t *p, unsigned v)
 }
 
 /* Returns AL; may set other registers in the reply. */
+/* T30 queue a print file: BH queue, BL user (bit 7 delete after
+ * printing), FCB S2/RC = address of the drive's owner (must be us). */
+static int t_queue_file(struct rq *q)
+{
+    uint8_t *fcb = q->fcb;
+    char path[PATH_MAX];
+    int guser;
+    if (q->r[M_BL] == 0xFF) /* validate only (PRINT Q=x): queue and drive */
+        return drive_ok(q->drv) ? 0 : 0xFF;
+    if ((fcb[F_S2] | fcb[F_S2 + 1] << 8) != cfg.node)
+        return 0xFF; /* the file is on another processor */
+    int user = q->r[M_BL] & 0x1F;
+    if (!drive_ok(q->drv) || has_wild(fcb + 1) || find_open(q->drv, user, fcb + 1, path, sizeof(path), &guser))
+        return 0xFF;
+    if (prt_queue_file(q->r[M_BH], path))
+        return 0xFF;
+    if ((q->r[M_BL] & 0x80) && !cfg.drive_ro[q->drv] && !open_by_other(path, q->lk->id, q->s->key)) {
+        close_own(path, q->lk->id, q->s->key);
+        unlink(path);
+    }
+    return 0;
+}
+
 static int t_function(struct rq *q)
 {
     uint8_t *r = q->r;
@@ -1377,6 +1401,12 @@ static int t_function(struct rq *q)
     case 25: /* lock/unlock drive */
     case 26: /* flush/free buffers */
         return 0;
+    case 29: /* de-spool mode */
+        return prt_despool(r[M_CH], dl, r[M_DH], &r[M_BL], &r[M_BH]);
+    case 30:
+        return t_queue_file(q);
+    case 32: /* network list out */
+        return prt_list_out(q->lk->id, q->s->key, r[M_DH], dl, q->rec);
     case 44:
         return c_open(q);
     case 45:

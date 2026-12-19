@@ -185,7 +185,7 @@ uart_init:                      ; DX = base
         mov al, 0x03
         out dx, al              ; LCR 8N1
         dec dx
-        mov al, 0x07
+        mov al, 0xC7            ; RX trigger 14: QEMU delivers 14 bytes per pass
         out dx, al              ; FCR: enable and clear FIFOs
         add dx, 2
         mov al, 0x03

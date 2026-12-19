@@ -17,7 +17,7 @@ plan" document in the project. The wire protocol is in
 
 ## Status
 
-Phases 1 (link up), 2 (core files) and 3 (sharing and locks) are done.
+Phases 1 (link up), 2 (core files), 3 (sharing and locks) and 4 (printing, serial lines, speed) are done.
 
 * tdfsd serves the file functions NETREQ sends: open, close, make, delete,
   rename, search first/next, set attributes, sequential and random read and
@@ -41,9 +41,18 @@ Phases 1 (link up), 2 (core files) and 3 (sharing and locks) are done.
   and sign-on).
 * The slave boots to the `0A}` prompt in about a second and survives a
   tdfsd restart. DIR, TYPE, COPY, RENAME, DELETE, SET and SHOW work on tdfsd
-  drives; a 600 KB COPY takes about 75 seconds (about 8 KB/s).
+  drives; a 600 KB COPY takes about 17 seconds (about 35 KB/s). It took 75
+  seconds until CKTSER and BOOTSER set the 16550 receive trigger to 14
+  bytes: QEMU hands a polled guest only as many bytes per pass as the
+  trigger level, so a trigger of 1 meant one byte per pass.
 * TASM and TLINK run in the slave on a tdfsd drive and build an
-  `OSSLAVEQ.SYS` identical to the `scripts/sysgen.sh` build (about 27 s).
+  `OSSLAVEQ.SYS` identical to the `scripts/sysgen.sh` build (about 8 s).
+* Printing (phase 4), modelled on the TurboDOS despooler (DSPOOL) and
+  spooler (SPOOLR), see below.
+* Real serial lines: `tty = /dev/ttyS0 115200` or `-y /dev/ttyS0:115200`
+  serves a TurboDOS machine on a serial port, one machine per line, beside
+  or instead of TCP (`listen = none`). The line is opened raw 8N1 (add
+  `rtscts` for hardware flow control) and reopened if it goes away.
 
 ### How drives map to Linux
 
@@ -65,6 +74,29 @@ Phases 1 (link up), 2 (core files) and 3 (sharing and locks) are done.
 * Open files are tracked by a token tdfsd stores in the FCB allocation map.
   After a tdfsd restart an old token reopens the file by name.
 
+### Printing
+
+A slave prints in two ways, and both end up in the spool directory
+(`spooldir`, default `<sysdir>/spool`) as
+`<printer>-YYYYMMDD-HHMMSS-n.prn`:
+
+* Spool mode (TurboDOS's default, and `QUEUE file`): the slave writes
+  `-PRINT-A.nnn` on its spool drive (a tdfsd drive) and queues it with T30.
+  tdfsd copies the file to the spool directory, stopping at the first ^Z
+  or trailing NUL padding of the last record, and deletes it when the slave
+  asked for that.
+* Direct mode (`PRINT P=A`): the characters arrive in T32 messages; the job
+  ends at end-of-print (program exit, T28) or when the process ends (T0).
+
+`printer A = lpr -P office` pipes each job of printer A into that command
+(through `sh -c`) and removes the file when it exits 0. Queues follow
+DSPOOL: each printer serves one queue (T29, `PRINTER B Q=A`; at start
+printer X serves queue X), a job goes to the first printer serving its
+queue, and a queue no printer serves holds its jobs in `spooldir/held`
+until `PRINTER` assigns one. The de-spool mode (suspend, begin over,
+terminate) is stored and reported but has nothing to act on, because a job
+is handed to Linux as soon as it is queued.
+
 ### Known limits
 
 * DIR prints the year 2026 as `<6`: the 1986 DIR only expects 19xx dates.
@@ -81,7 +113,7 @@ Phases 1 (link up), 2 (core files) and 3 (sharing and locks) are done.
 | `boot/bootser.asm` | boot loader (NASM) |
 | `turbodos/` | TASM sources of the PC modules, `OSSLAVEQ.GEN` / `.PAR` |
 | `scripts/` | `build-boot.sh`, `sysgen.sh`, `run-qemu.sh` |
-| `tests/` | `test_link.py` (protocol), `test_fs.py` (file functions), `peer.py` (Python requester), `qemu_smoke.py` (boot and restart), `qemu_gate.py` (phase 2 commands in QEMU), `qemu_gate3.py` (build in the slave, two slaves and a lock), `randtest.asm` / `locktest.asm` (test programs, built with `build-cmd.sh`) |
+| `tests/` | `test_link.py` (protocol), `test_fs.py` (file functions), `peer.py` (Python requester), `qemu_smoke.py` (boot and restart), `qemu_gate.py` (phase 2 commands in QEMU), `qemu_gate3.py` (build in the slave, two slaves and a lock), `qemu_gate4.py` (printing, serial line), `randtest.asm` / `locktest.asm` / `lsttest.asm` (test programs, built with `build-cmd.sh`) |
 | `docs/link-protocol.md` | link protocol |
 
 ## Building
@@ -127,6 +159,7 @@ make test                                        # protocol and file functions, 
 python3 tests/qemu_smoke.py build/tdosboot.img /srv/tdos/sys --restart
 python3 tests/qemu_gate.py /path/to/turbodos/cmds      # DIR, COPY ... in QEMU
 python3 tests/qemu_gate3.py /path/to/sysgen/tools      # TASM/TLINK in QEMU, two-slave locks
+python3 tests/qemu_gate4.py /path/to/turbodos/cmds     # printing, serial line (pty)
 ```
 
 `qemu_gate.py` needs the TurboDOS `.CMD` files (DIR, TYPE, COPY, RENAME,
@@ -146,7 +179,8 @@ slaves at once.
 | Option | Meaning |
 | --- | --- |
 | `-c FILE` | configuration file (default `/etc/tdfsd.conf` if present) |
-| `-l HOST:PORT` | listen address, default `127.0.0.1:7010` |
+| `-l HOST:PORT` | listen address, default `127.0.0.1:7010`; `none` for serial lines only |
+| `-y TTY[:BAUD]` | also serve the serial line TTY (default 115200 baud); repeatable |
 | `-s DIR` | directory holding `OSSLAVEx.SYS` |
 | `-v`, `-vv`, `-vvv` | log requests; also each record transferred; also every frame |
 | `-t FILE` | append every frame to FILE |
