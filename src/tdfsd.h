@@ -1,0 +1,150 @@
+/*
+ * tdfsd - TurboDOS file server for Linux.
+ *
+ * Shared definitions.  See docs/link-protocol.md for the wire protocol.
+ */
+#ifndef TDFSD_H
+#define TDFSD_H
+
+#include <stdint.h>
+#include <stdio.h>
+
+/* ---- link protocol ---------------------------------------------------- */
+
+#define LK_FLAG 0x7E
+#define LK_ESC 0x7D
+
+#define FT_DATA 0x01
+#define FT_ACK 0x02
+#define FT_HELLO 0x03
+#define FT_PING 0x04
+#define FT_PONG 0x05
+
+#define LK_VERSION 1
+#define LK_MAXFRAME 196   /* type + seq + payload + crc, unstuffed */
+#define LK_MAXMSG 184     /* largest TurboDOS message (MSGLEN 0xB8) */
+#define LK_RETRY_MS 500
+#define LK_MAXSENDS 6
+#define LK_HELLO_MS 1000
+#define LK_IDLE_MS 2000
+#define LK_MAXPINGS 3
+#define LK_TXQ 32
+
+/* ---- TurboDOS message layout (offsets without the 4 linkage bytes) ----- */
+
+#define M_LEN 0x00 /* MSGLEN */
+#define M_DID 0x01 /* destination address (word) */
+#define M_PID 0x03 /* process id */
+#define M_SID 0x04 /* source address (word) */
+#define M_OID 0x06 /* originator address (word) */
+#define M_OPR 0x08 /* originator process id */
+#define M_LVL 0x09 /* forwarding level */
+#define M_FCD 0x0A /* format code */
+#define M_AL 0x0B  /* body: AL */
+#define M_CL 0x0C  /* CL = function number */
+#define M_CH 0x0D
+#define M_DL 0x0E
+#define M_DH 0x0F
+#define M_BL 0x10
+#define M_BH 0x11
+#define M_USR 0x12 /* user number (bits 0-4) and flags (bit 5 = T-function) */
+#define M_FCB 0x13 /* 36-byte FCB, then the COMPAT byte */
+#define M_REC 0x38 /* 128-byte record when the message has an FCB part */
+#define M_HDRLEN 11
+
+#define FCD_FIRST 0x01
+#define FCD_LAST 0x02
+#define FCD_CONT 0x04
+#define FCD_RQFCB 0x08
+#define FCD_RQREC 0x10
+#define FCD_RPFCB 0x20
+#define FCD_RPREC 0x40
+#define FCD_REPLY 0x80
+
+/* ---- configuration ----------------------------------------------------- */
+
+struct config {
+    char listen_host[64];
+    int listen_port;
+    uint16_t node;        /* our network address */
+    char sysdir[1024];    /* where OSSLAVEx.SYS files live */
+    char suffix;          /* default download suffix */
+    uint8_t sysdrive;     /* system drive reported to slaves (0 = A) */
+    char drive[16][1024]; /* host directory per remote drive, "" = none */
+};
+
+extern struct config cfg;
+extern int verbose;
+extern FILE *tracef;
+
+/* ---- link state -------------------------------------------------------- */
+
+struct txmsg {
+    uint8_t len;
+    uint8_t data[LK_MAXMSG];
+};
+
+struct link {
+    int fd;
+    int id;
+    char peername[64];
+
+    /* receive side */
+    uint8_t rbuf[LK_MAXFRAME + 8];
+    int rlen;
+    int in_frame;
+    int esc;
+    int overflow;
+    int last_rx_seq;      /* -1 = none */
+
+    /* transmit side */
+    uint8_t txseq;
+    struct txmsg txq[LK_TXQ];
+    int txq_head, txq_count;
+    int awaiting_ack;
+    int sends;
+    uint64_t retry_at;
+
+    /* outgoing socket bytes */
+    uint8_t *obuf;
+    size_t olen, ocap;
+
+    /* liveness */
+    uint32_t peer_boot;
+    int peer_known;
+    int hello_ok;
+    uint64_t hello_at;
+    uint64_t last_rx;
+    int pings;
+    uint64_t ping_at;
+
+    /* slave download */
+    FILE *dl;
+    char dl_suffix;
+    uint32_t dl_records;
+
+    /* statistics */
+    unsigned long rx_frames, tx_frames, bad_frames;
+};
+
+/* link.c */
+uint16_t crc16(const uint8_t *p, int n);
+void link_init(struct link *lk, int fd, int id, const char *peer);
+void link_free(struct link *lk);
+void link_input(struct link *lk, const uint8_t *p, size_t n, uint64_t now);
+void link_timer(struct link *lk, uint64_t now);
+uint64_t link_next_deadline(struct link *lk);
+int link_send_msg(struct link *lk, const uint8_t *msg, int len, uint64_t now);
+void link_start(struct link *lk, uint64_t now);
+
+/* msg.c */
+void msg_receive(struct link *lk, uint8_t *msg, int len, uint64_t now);
+void msg_link_reset(struct link *lk, const char *why);
+const char *fn_name(int tfn, int fn);
+
+/* tdfsd.c */
+uint64_t now_ms(void);
+void logmsg(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+void trace_frame(struct link *lk, int dir, const uint8_t *f, int n);
+
+#endif

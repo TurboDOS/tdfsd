@@ -1,0 +1,18 @@
+CC ?= cc
+CFLAGS ?= -O2 -g -Wall -Wextra -Wno-unused-parameter -std=gnu11
+
+OBJS = src/tdfsd.o src/link.o src/msg.o
+
+tdfsd: $(OBJS)
+	$(CC) $(CFLAGS) -o $@ $(OBJS)
+
+src/%.o: src/%.c src/tdfsd.h
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+test: tdfsd
+	python3 tests/test_link.py
+
+clean:
+	rm -f tdfsd src/*.o
+
+.PHONY: test clean

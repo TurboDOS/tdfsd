@@ -1,0 +1,102 @@
+# tdfsd link protocol, version 1
+
+The link carries TurboDOS network messages between one TurboDOS machine
+(a QEMU PC, a 16550 UART) and the Linux server `tdfsd` (a TCP socket). It
+is a point-to-point byte stream, so the protocol adds framing, a checksum,
+acknowledgements and liveness detection. The TurboDOS message itself is
+carried unchanged.
+
+## Byte stuffing and framing
+
+```
+7E | type | seq | payload ... | crc-hi | crc-lo | 7E
+```
+
+* `7E` (FLAG) starts and ends every frame. Back-to-back frames may share one
+  FLAG, and any number of FLAGs may appear between frames.
+* Inside a frame, a data byte equal to `7E` or `7D` is sent as `7D`
+  followed by the byte XOR `20`.
+* The CRC is CRC-16/CCITT-FALSE (polynomial `0x1021`, initial value
+  `0xFFFF`, no reflection, no final XOR) over the unstuffed `type`, `seq`
+  and payload bytes. It is sent high byte first.
+* A receiver drops a frame whose CRC is wrong, which is shorter than 4
+  bytes (type, seq, CRC), or whose unstuffed length exceeds 196 bytes.
+
+## Frame types
+
+| Type | Name  | seq | Payload |
+|------|-------|-----|---------|
+| 0x01 | DATA  | 0 or 1, alternating per direction | One TurboDOS message: the 11-byte header and body, exactly MSGLEN bytes (at most 184) |
+| 0x02 | ACK   | seq of the DATA frame being acknowledged | none |
+| 0x03 | HELLO | 0 = please answer, 1 = answer | version (1 byte, = 1), flags (1 byte, 0), node address (2 bytes, little endian), boot id (4 bytes) |
+| 0x04 | PING  | 0 | none |
+| 0x05 | PONG  | 0 | none |
+
+Unknown types are ignored.
+
+## DATA and ACK (stop-and-wait)
+
+* Each side keeps a transmit sequence bit, starting at 0. It sends one DATA
+  frame and waits for the ACK with the same seq before sending the next.
+  After an ACK it flips the bit.
+* With no ACK after 500 ms the sender sends the same frame again. After 6
+  sends without an ACK it gives up: the TurboDOS driver reports the peer as
+  crashed, and tdfsd drops the message and logs it.
+* The receiver remembers the seq of the last DATA frame it accepted
+  ("none" after start-up or a peer restart). A DATA frame with that same seq
+  is a duplicate: it is acknowledged again and discarded.
+* A receiver acknowledges a new DATA frame only once it has stored it. If it
+  has no free buffer it sends nothing, and the sender's retry is the flow
+  control.
+
+## HELLO and peer restarts
+
+* Each side picks a boot id when it starts (tdfsd: random; TurboDOS: from the
+  PIT counter and the CMOS clock). It sends HELLO with seq 0 when it starts
+  and when a TCP connection opens, and repeats it every second until it gets
+  any HELLO back.
+* A side receiving HELLO with seq 0 answers with HELLO seq 1.
+* When a HELLO carries a boot id different from the last one seen from that
+  peer, the peer has restarted. The receiver then sets its "last accepted
+  seq" to none and its transmit seq to 0, and discards any DATA frame it was
+  retrying. tdfsd drops every session of that link; the TurboDOS driver
+  reports the peer as crashed once.
+* The boot loader BOOTSER sends HELLO too, with its own boot id, so the
+  operating system that follows it is seen as a restart.
+
+## PING and PONG
+
+* A side that has received nothing for 2 seconds sends PING; the peer answers
+  PONG. Any valid frame counts as traffic.
+* After 3 PINGs with nothing received (about 6 seconds), the peer is treated
+  as gone, in the same way as a restart.
+* A TCP disconnect on the tdfsd side ends the link at once.
+
+## Addressing
+
+The link is point-to-point, so neither side routes on MSGDID. By default the
+TurboDOS machine is network address `0x0100` (circuit 1, node 0) and tdfsd is
+`0x0101`. Several QEMU machines may connect to one tdfsd; each TCP connection
+is its own link, and tdfsd keys its sessions by connection as well as by
+originator, so they may all use the same addresses.
+
+## Slave download
+
+A diskless TurboDOS slave is booted with the download exchange that TurboDOS
+masters already implement (NETSVC `SVDNLD`):
+
+1. The boot loader sends a request with MSGLEN 12: the 11-byte header (MSGPID,
+   MSGOID and MSGFCD zero) and a 1-byte body holding the download suffix
+   character, for example `Q`.
+2. tdfsd replies with MSGLEN 0x8B: the header and the next 128-byte record of
+   `OSSLAVEQ.SYS`.
+3. The loader repeats the request until it gets a reply with MSGLEN 12. That
+   reply's body byte is the system drive (0 = A), which the loader passes to
+   the operating system in AL.
+
+A request whose body byte is below 0x20 asks for the suffix instead (as the
+IMS ARCNET loader does with body byte 5). tdfsd answers with MSGLEN 12 and its
+configured default suffix in the body.
+
+The loader stores the records from segment 0x0050 offset 0 upward and then
+jumps to 0050:0000.
