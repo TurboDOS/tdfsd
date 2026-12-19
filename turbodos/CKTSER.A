@@ -36,6 +36,7 @@ MAXRX	==	196			; largest unstuffed frame
 	LOC	Data#
 ;
 CKTBAS::WORD	0x2F8			; patch point: UART base (COM2)
+CKTIRQ::BYTE	3			; patch point: its IRQ (0xFF = none)
 PEERAD::WORD	0x0101			; patch point: address of tdfsd
 ;
 HELPL:	BYTE	2,0			; HELLO payload: version 2, flags 0
@@ -99,15 +100,17 @@ CKTIN_::
 	OUT	DX,AL
 	MOV	DX,CKTBAS
 	INC	DX
-	XOR	AL,AL
-	OUT	DX,AL			; IER: polled
-	INC	DX
+	MOV	AL,=0x01
+	OUT	DX,AL			; IER: receive data, only to wake the
+	INC	DX			; CPU from the idle HLT (WAKIRQ)
 	MOV	AL,=0xC7		; FIFOs on and cleared, RX trigger 14 (QEMU then
 					; hands over 14 bytes at a time, not 1)
 	OUT	DX,AL
 	ADD	DX,=2
-	MOV	AL,=0x03		; DTR, RTS
+	MOV	AL,=0x0B		; DTR, RTS, OUT2 (IRQ enable on a PC)
 	OUT	DX,AL
+	MOV	AL,CKTIRQ
+	CALL	WAKIRQ#
 ;
 	XOR	AL,AL			; boot id: CMOS seconds and minutes,
 	OUT	=0x70,AL		; PIT channel 0 count

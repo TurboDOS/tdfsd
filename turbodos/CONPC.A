@@ -1,6 +1,7 @@
 ;
 ;	CONPC.A - TurboDOS console driver for a PC 16550 UART (COM1),
-;	polled, 115200 baud 8N1.
+;	polled, 115200 baud 8N1.  The receive interrupt (IRQ CONIRQ) only
+;	wakes the CPU from the idle HLT, see WAKIRQ in NITPC.
 ;
 ;	CONDR_ CH=console number (ignored), DL=function:
 ;	  0 status: AL=-1 and CL=char if a character is waiting (not consumed)
@@ -25,6 +26,7 @@ LSR	==	5			; line status
 	LOC	Data#
 ;
 CONBAS::WORD	CONIO			; patch point: UART base
+CONIRQ::BYTE	4			; patch point: its IRQ (0xFF = none)
 LOOKF:	BYTE	0			; 0xFF = LOOKC holds a character
 LOOKC:	BYTE	0
 RXSPH:	WORD	0			; input-available semaphore
@@ -51,16 +53,17 @@ CONNIT::
 	OUT	DX,AL
 	MOV	DX,CONBAS
 	INC	DX
-	XOR	AL,AL
-	OUT	DX,AL			; IER: polled
+	MOV	AL,=0x01
+	OUT	DX,AL			; IER: receive data, to wake the CPU
 	INC	DX
 	MOV	AL,=0x07		; FIFOs on and cleared
 	OUT	DX,AL
 	ADD	DX,=2
-	MOV	AL,=0x03		; DTR, RTS
+	MOV	AL,=0x0B		; DTR, RTS, OUT2 (IRQ enable on a PC)
 	OUT	DX,AL
 	MOV	LOOKF,=0
-	RET
+	MOV	AL,CONIRQ
+	JMP	WAKIRQ#
 ;
 CONDR_::
 	TEST	DL,DL

@@ -60,6 +60,7 @@ RXSTOP	==	0x80
 	LOC	Data#
 ;
 NEBASE::WORD	0x300			; patch point: card I/O base
+CKTIRQ::BYTE	9			; patch point: its IRQ (0xFF = none)
 PEERAD::WORD	0x0101			; patch point: address of tdfsd
 ;
 HELPL:	BYTE	2,0			; HELLO payload: version 2, flags 0
@@ -123,7 +124,8 @@ NETAB2:	BYTE	NCR,0x22		; page 0, start
 	BYTE	NRCR,0x04		; accept broadcasts and our address
 	BYTE	NTCR,0x00		; normal transmit
 	BYTE	NISR,0xFF
-	BYTE	0xFF
+	BYTE	NIMR,0x01		; packet received: only wakes the CPU
+	BYTE	0xFF			; from the idle HLT (WAKIRQ in NITPC)
 ;
 	LOC	Code#
 ;
@@ -179,6 +181,8 @@ __MA:	XOR	AL,AL
 	MOV	SI,&NETAB2
 	CALL	NESET
 	POP	ES
+	MOV	AL,CKTIRQ
+	CALL	WAKIRQ#
 ;
 	XOR	AL,AL			; boot id: CMOS seconds and minutes,
 	OUT	=0x70,AL		; PIT channel 0 count
@@ -445,9 +449,14 @@ __X:	POP	ES
 	RET
 ;
 ;	RXFRM: take one frame from the receive ring. ZF=1 if the ring was
-;	empty. (Caller owns the card; ES = DS.)
+;	empty. (Caller owns the card; ES = DS.)  PRX is cleared before CURR
+;	is read, so the card's interrupt line drops and a frame that comes
+;	in later raises it again (a new edge for WAKIRQ).
 ;
-RXFRM:	MOV	BL,=NCR			; CURR is on page 1
+RXFRM:	MOV	BL,=NISR		; clear "packet received"
+	MOV	AL,=0x01
+	CALL	NEOUT
+	MOV	BL,=NCR			; CURR is on page 1
 	MOV	AL,=0x62
 	CALL	NEOUT
 	MOV	BL,=NISR
