@@ -16,6 +16,12 @@ Besides the serial link, the slave can use an NE2000 or a virtio-net card.
 command line for each method, as well as for real serial lines and real
 NE2000 machines.
 
+A Z80 TurboDOS master can use tdfsd too: the
+[TurboDOS/RomWBW](https://github.com/TurboDOS/RomWBW) drivers (WBWNET,
+circuit driver CKTWBW) put tdfsd drives on RomWBW boards such as the
+RC2014 and SC126, over a serial line. That has been tested in SIMH. See
+section 4 of [docs/connecting.md](docs/connecting.md).
+
 The plan, with the reasoning behind it, is the "TurboDOS Linux file server
 plan" document in the project. The wire protocol is in
 [docs/link-protocol.md](docs/link-protocol.md).

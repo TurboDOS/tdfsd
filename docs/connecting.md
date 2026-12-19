@@ -1,7 +1,8 @@
 # Connecting a TurboDOS slave to tdfsd
 
 A slave can reach tdfsd in three ways: a serial link, an NE2000 Ethernet card
-or a virtio-net card. Each way has its own system file and boot image. One
+or a virtio-net card. Section 4 covers a Z80 TurboDOS master on RomWBW,
+which reaches tdfsd over a serial link. Each way has its own system file and boot image. One
 tdfsd can serve all of them at once, because every boot loader asks for its
 own system file by suffix.
 
@@ -182,6 +183,49 @@ qemu-system-i386 -machine pc -cpu 486 -m 4 -display none \
 The driver keeps its rings at physical 0x90000-0x9C7FF, and the boot loader
 keeps its rings at 0x80000-0x88FFF. `OSSLAVEV.SYS` leaves that memory out of
 TurboDOS's memory table.
+
+## 4. A Z80 TurboDOS master on RomWBW (RC2014, SC126)
+
+The [TurboDOS/RomWBW](https://github.com/TurboDOS/RomWBW) drivers include
+WBWNET, a Z80 TurboDOS 1.43 network master for RomWBW boards. It is not a
+diskless slave: it boots from its own disk with OSLOAD and keeps its local
+HBIOS disks as A:-E:. Its F:-O: are tdfsd drives A:-J:, and its printer A is
+tdfsd's printer A. Its circuit driver CKTWBW is a Z80 port of `CKTSER`,
+using link protocol version 2 over any HBIOS serial unit. The machine is
+0x0100 and tdfsd is 0x0101, as for the slaves. tdfsd needs no system file
+for it.
+
+### On a real serial line
+
+Cable the board's second serial port to Linux and set `CKTUNT` in
+`wbwnet.par` to that HBIOS unit (default 1; the console must be another
+unit). CKTWBW sets the line to 115200 8N1 at start-up (`CKTCFG`).
+
+```
+tty = /dev/ttyUSB0 115200
+```
+
+### In SIMH
+
+SIMH AltairZ80 runs RomWBW and has a 6850 ACIA whose line can be a TCP
+connection to tdfsd's `listen` port:
+
+```
+listen = 127.0.0.1:7010
+```
+
+```
+set m2sio0 enabled
+set m2sio0 iobase=10
+attach m2sio0 connect=127.0.0.1:7010;notelnet
+d m2sio0 m2inten0 1
+```
+
+That needs a RomWBW ROM with the ACIA enabled and a small patch to SIMH's
+6850. The ROM config, the patch, a complete script that boots WBWNET and
+runs DIR, TYPE and COPY against tdfsd, and the gotchas are in RomWBW's
+`docs/simh-test.md`. SIMH has no Z180, so Z180-only code needs real
+hardware or EmulatorKit.
 
 ## Serving everything at once
 

@@ -62,6 +62,9 @@ sysgen.sh, then run gates 2 and 3 on every transport that uses it.
 * **Keep the three drivers in step.** `CKTSER`, `CKTNE2` and `CKTVIO` share
   the same frame logic: FRAMEIN, FDATA, FACK, FHELLO, TIMERS, SNDCTL, PIGGY
   and SEND. A protocol change goes into all three, and into `src/link.c`.
+  The Z80 port `CKTWBW.MAC` in the TurboDOS/RomWBW repository has the same
+  logic, so a protocol change goes there too. It is tested in SIMH (that
+  repository's `docs/simh-test.md`).
 * **Boot loaders stay at protocol version 1.** They send plain ACKs and
   never set seq bits 5-7. tdfsd learns the peer's version from each HELLO.
 * **Keep the boot images stable.** `bootser.bin` (Q) and `bootserE.bin` must
