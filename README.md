@@ -116,6 +116,17 @@ which `OSSLAVEV.PAR` leaves out of the memory table (TPA top 0x9000).
 `-DVIRTIO`, rings at physical 0x80000-0x88FFF, device reset before the
 jump). It is QEMU-only; the NE2000 is the path for real machines.
 
+### Interrupts
+
+The drivers are polled: their poll routines do all the work. Their
+devices also raise an interrupt, only to wake the CPU when the dispatcher
+halts while idle, as a dispatcher with an idle HLT does. `WAKIRQ` in NITPC
+points the IRQ at a handler that only acknowledges the 8259s, and unmasks
+it. CONPC uses IRQ 4 (`CONIRQ`), CKTSER IRQ 3 and CKTNE2 IRQ 9 (`CKTIRQ`).
+These are patch points, and 0xFF leaves that device without an interrupt.
+CKTVIO has none. With the stock dispatcher, which never halts, the
+interrupts change nothing.
+
 ### Link speed
 
 Since link protocol version 2 a DATA frame carries the ACK of the frame it
