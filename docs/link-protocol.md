@@ -95,6 +95,16 @@ reply) and reply (carrying the ACK of the request).
 * The boot loader BOOTSER sends HELLO too, with its own boot id, so the
   operating system that follows it is seen as a restart.
 
+## Polled peers (HELLO flags bit 0)
+
+A peer that runs the link only while it has a request of its own in
+progress sets bit 0 of the HELLO flags byte. TurboDOS/PC over a DOS packet
+driver (TPCPKT) does this: between DOS calls nothing on the PC reads the
+network. tdfsd then never sends PING to that peer and never treats its
+silence as a restart; the peer's next HELLO with a new boot id still
+resets the link. The peer itself still sends PING while it waits for a
+reply.
+
 ## PING and PONG
 
 * A side that has received nothing for 2 seconds sends PING; the peer answers

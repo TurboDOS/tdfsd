@@ -237,10 +237,35 @@ static int valid_char(int c)
     return c > ' ' && c < 0x7F && !strchr(".?*:;,=<>[]|/\\\"", c);
 }
 
+/* TurboDOS/PC keeps the MS-DOS "." and ".." entries of a sub-directory as
+ * files of those names in the sub-directory's user area.  On the host they
+ * are hidden dot files. */
+#define HOST_DOT ".TPCDOT"
+#define HOST_DOTDOT ".TPCDOTDOT"
+
+static int dots11(const uint8_t *n)
+{
+    int k = 0;
+    while (k < 2 && (n[k] & 0x7F) == '.')
+        k++;
+    if (k == 0)
+        return 0;
+    for (int i = k; i < 11; i++)
+        if ((n[i] & 0x7F) != ' ')
+            return 0;
+    return k;
+}
+
 /* Host name -> 11-byte FCB name.  Returns 0 if it doesn't fit 8.3. */
 static int host_to_11(const char *h, uint8_t out[11])
 {
     memset(out, ' ', 11);
+    if (!strcasecmp(h, HOST_DOT) || !strcasecmp(h, HOST_DOTDOT)) {
+        out[0] = '.';
+        if (strlen(h) > strlen(HOST_DOT))
+            out[1] = '.';
+        return 1;
+    }
     const char *dot = strrchr(h, '.');
     size_t nl = dot ? (size_t)(dot - h) : strlen(h);
     size_t tl = dot ? strlen(dot + 1) : 0;
@@ -264,6 +289,11 @@ static int host_to_11(const char *h, uint8_t out[11])
 static int name11_to_host(const uint8_t *n, char *out)
 {
     int k = 0, i;
+    int dots = dots11(n);
+    if (dots) {
+        strcpy(out, dots == 1 ? HOST_DOT : HOST_DOTDOT);
+        return 1;
+    }
     for (i = 0; i < 8 && (n[i] & 0x7F) != ' '; i++) {
         int c = toupper(n[i] & 0x7F);
         if (!valid_char(c))
@@ -338,6 +368,19 @@ static int attr_set(const char *path, unsigned bits)
         return 0;
     }
     return setxattr(path, XATTR_NAME, &b, 1, 0) ? -1 : 0;
+}
+
+/* The last-record byte count of an empty file.  TurboDOS/PC stores the user
+ * number a sub-directory entry points to there (C30 with f6), and a host
+ * file of 0 bytes has no last record to hold it. */
+#define XATTR_LRBC "user.turbodos.lrbc"
+
+static uint8_t lrbc_get(const char *path)
+{
+    uint8_t b = 0;
+    if (getxattr(path, XATTR_LRBC, &b, 1) != 1)
+        return 0;
+    return b;
 }
 
 static int host_ro(const struct stat *st)
@@ -443,7 +486,7 @@ static void list_user(int drv, int user, struct fent **v, int *n, int *cap)
         memcpy(f->name, n11, 11);
         uint64_t recs = ((uint64_t)st.st_size + 127) / 128;
         f->nrec = recs > MAXREC ? MAXREC : (uint32_t)recs;
-        f->lastbytes = (uint8_t)(st.st_size % 128);
+        f->lastbytes = st.st_size ? (uint8_t)(st.st_size % 128) : lrbc_get(p);
         f->attr = attr_get(p);
         f->ro = host_ro(&st);
     }
@@ -811,6 +854,8 @@ static int c_open(struct rq *q)
         return 0xFF;
     uint8_t last = 0;
     uint32_t nrec = handle_nrec(h, &last);
+    if (nrec == 0)
+        last = lrbc_get(path); /* a sub-directory entry: its user number */
     uint32_t ext = (uint32_t)(fcb[F_S2] & 0x3F) * 32 + (fcb[F_EX] & 0x1F);
     if (q->fn != 44)
         ext = fcb[F_EX] & 0x1F; /* C15 zeroes S2; T44 does not */
@@ -974,6 +1019,20 @@ static int c_setattr(struct rq *q)
         return 0xFF;
     if (attr_set(path, attrs_from_name(fcb + 1)))
         logmsg(0, "%s: cannot store attributes: %s", path, strerror(errno));
+    /* before the mode change: a read-only file takes no xattr */
+    if (fcb[6] & 0x80) { /* f6: set the last record byte count */
+        uint8_t cnt = fcb[F_CR];
+        off_t size = st.st_size;
+        if (size == 0) {
+            if (cnt ? setxattr(path, XATTR_LRBC, &cnt, 1, 0)
+                    : (removexattr(path, XATTR_LRBC) && errno != ENODATA && errno != ENOTSUP))
+                logmsg(0, "%s: cannot store the byte count: %s", path, strerror(errno));
+        } else if (cnt > 0 && cnt < 128) {
+            off_t full = ((size + 127) / 128) * 128;
+            if (truncate(path, full - 128 + cnt))
+                logmsg(0, "%s: truncate failed: %s", path, strerror(errno));
+        }
+    }
     mode_t m = st.st_mode & 07777;
     if (fcb[9] & 0x80)
         m &= ~(mode_t)0222;
@@ -981,15 +1040,6 @@ static int c_setattr(struct rq *q)
         m |= S_IWUSR | ((m & S_IRGRP) ? S_IWGRP : 0);
     if (m != (st.st_mode & 07777))
         chmod(path, m);
-    if (fcb[6] & 0x80) { /* f6: set the last record byte count */
-        unsigned cnt = fcb[F_CR];
-        off_t size = st.st_size;
-        if (size > 0 && cnt > 0 && cnt < 128) {
-            off_t full = ((size + 127) / 128) * 128;
-            if (truncate(path, full - 128 + cnt))
-                logmsg(0, "%s: truncate failed: %s", path, strerror(errno));
-        }
-    }
     return 0;
 }
 

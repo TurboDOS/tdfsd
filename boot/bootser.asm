@@ -21,8 +21,10 @@
 ;
 ; With -DVIRTIO it downloads over a legacy virtio-net PCI device (QEMU
 ; -machine pc, virtio-net-pci,disable-modern=on) found with the PCI BIOS, in
-; the same Ethernet frames. Its rings and buffers sit at physical 0x80000 to
-; 0x88FFF, and the device is reset before the jump to the system. That is
+; the same Ethernet frames. Its rings sit at physical 0x70000 to 0x7FFFF,
+; laid out for the queue size the device reports (up to 1024 entries; QEMU 10
+; gives 1024, older versions 256), its buffers at 0x86000 to 0x888FF, and
+; the device is reset before the jump to the system. That is
 ; BOOTVE (tdosbootW.img), which loads OSSLAVEV.SYS.
 
         bits 16
@@ -48,8 +50,8 @@ EFB     equ 0x1200              ; Ethernet frame buffer (NE2K, VIRTIO)
 %endif
 %ifdef VIRTIO
 %define ETHER
-VRXQSEG equ 0x8000              ; receive queue: desc, avail +0x1000, used +0x2000
-VTXQSEG equ 0x8300              ; transmit queue
+VRXQSEG equ 0x7000              ; receive queue: desc, avail [rxavo], used [rxuso]
+VTXQSEG equ 0x7800              ; transmit queue: desc, avail [txavo], used [txuso]
 VRXBSEG equ 0x8600              ; VRXN receive buffers of 2 KB (physical 0x86000)
 VTXBSEG equ 0x8800              ; one transmit buffer (physical 0x88000)
 VRXN    equ 4
@@ -592,11 +594,11 @@ vnote:                          ; notify queue AX
         out dx, ax
         ret
 
-qsetup:                         ; queue BX at paragraph AX (3 pages, cleared)
-        mov es, ax
-        push ax
-        xor di, di
-        mov cx, 0x1800
+qsetup:                         ; queue BX at paragraph AX (8 pages, cleared)
+        mov es, ax              ; -> AX = size N - 1, CX = avail ring offset,
+        push ax                 ; DX = used ring offset; CF=1 if N is not a
+        xor di, di              ; power of 2 from 1 to 1024
+        mov cx, 0x4000
         xor ax, ax
         rep stosw
         push ds
@@ -608,14 +610,32 @@ qsetup:                         ; queue BX at paragraph AX (3 pages, cleared)
         mov dx, [vbase]
         add dx, 0x0C            ; queue size
         in ax, dx
-        dec ax
-        mov [qmask], ax
+        mov cx, ax
+        dec cx
+        cmp cx, 1023
+        ja .bad
+        test cx, ax
+        jnz .bad
         pop ax
         mov al, ah              ; page number
         xor ah, ah
         mov dx, [vbase]
         add dx, 0x08
         out dx, ax
+        mov ax, cx              ; N - 1
+        inc cx
+        shl cx, 1               ; 2N
+        mov dx, cx
+        shl cx, 1
+        shl cx, 1
+        shl cx, 1               ; 16N: the avail ring follows the descriptors
+        add dx, cx
+        add dx, 6 + 0x0FFF      ; and the used ring starts on the next page
+        and dx, 0xF000
+        clc
+        ret
+.bad:   pop ax
+        stc
         ret
 
 vrxpost:                        ; post receive descriptor BX
@@ -623,12 +643,14 @@ vrxpost:                        ; post receive descriptor BX
         mov ax, VRXQSEG
         mov es, ax
         mov di, [rxavl]
-        and di, [qmask]
+        and di, [rxmask]
         shl di, 1
-        mov [es:di + 0x1004], bx
+        add di, [rxavo]
+        mov [es:di + 4], bx
         inc word [rxavl]
         mov ax, [rxavl]
-        mov [es:0x1002], ax
+        mov di, [rxavo]
+        mov [es:di + 2], ax
         pop es
         ret
 
@@ -671,9 +693,17 @@ vio_init:
         mov ax, VRXQSEG
         xor bx, bx
         call qsetup
+        jc .no
+        mov [rxmask], ax
+        mov [rxavo], cx
+        mov [rxuso], dx
         mov ax, VTXQSEG
         mov bx, 1
         call qsetup
+        jc .no
+        mov [txmask], ax
+        mov [txavo], cx
+        mov [txuso], dx
         mov dx, [vbase]         ; our MAC address
         add dx, 0x14
         mov di, mymac
@@ -755,17 +785,20 @@ send_frame:                     ; TXB (type, seq, payload), CX = its length
         mov [es:10], ax
         mov [es:12], ax
         mov di, [txavl]
-        and di, [qmask]
+        and di, [txmask]
         shl di, 1
-        mov [es:di + 0x1004], ax
+        add di, [txavo]
+        mov [es:di + 4], ax
         inc word [txavl]
         mov ax, [txavl]
-        mov [es:0x1002], ax
+        mov di, [txavo]
+        mov [es:di + 2], ax
         mov ax, 1
         call vnote
         call ticks
         mov bx, ax
-.w:     mov ax, [es:0x2002]     ; wait until the device has sent it
+        mov di, [txuso]
+.w:     mov ax, [es:di + 2]     ; wait until the device has sent it
         cmp ax, [txavl]
         je .d
         call ticks
@@ -787,7 +820,8 @@ recv_frame:                     ; -> RXB, CX = length (type, seq, payload); CF=1
         ret
 .poll:  mov ax, VRXQSEG
         mov es, ax
-        mov ax, [es:0x2002]     ; used idx
+        mov di, [rxuso]
+        mov ax, [es:di + 2]     ; used idx
         push ds
         pop es
         cmp ax, [rxseen]
@@ -795,11 +829,12 @@ recv_frame:                     ; -> RXB, CX = length (type, seq, payload); CF=1
         mov ax, VRXQSEG
         mov es, ax
         mov di, [rxseen]
-        and di, [qmask]
+        and di, [rxmask]
         mov cl, 3
         shl di, cl
-        mov bx, [es:di + 0x2004] ; buffer number
-        mov dx, [es:di + 0x2008] ; bytes written
+        add di, [rxuso]
+        mov bx, [es:di + 4]     ; buffer number
+        mov dx, [es:di + 8]     ; bytes written
         inc word [rxseen]
         push ds
         pop es
@@ -947,7 +982,12 @@ rxhdr:    times 4 db 0
 %endif
 %ifdef VIRTIO
 vbase:    dw 0
-qmask:    dw 0
+rxmask:   dw 0
+rxavo:    dw 0
+rxuso:    dw 0
+txmask:   dw 0
+txavo:    dw 0
+txuso:    dw 0
 rxseen:   dw 0
 rxavl:    dw 0
 txavl:    dw 0

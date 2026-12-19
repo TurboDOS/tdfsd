@@ -85,8 +85,14 @@ sysgen.sh, then run gates 2 and 3 on every transport that uses it.
   * TASM reports only an error count. Find the bad line by bisecting.
 * **Shift counts on the 8086.** `SHL r,CL` clobbers CL, and CL is often
   holding a length. Use repeated `SHL AX,=1` when CL is live.
-* **Memory map.** CKTVIO uses physical 0x90000-0x9C7FF, and OSSLAVEV.PAR
-  leaves it out of MEMTBL. The virtio boot loader uses 0x80000-0x88FFF.
+* **Memory map.** CKTVIO uses physical 0x88000-0x9E7FF, and OSSLAVEV.PAR
+  leaves it out of MEMTBL. The virtio boot loader uses 0x70000-0x7FFFF
+  for its rings and 0x86000-0x888FF for its buffers.
+* **virtio queue size.** A legacy virtio device decides the queue size,
+  and the driver can't change it: QEMU 10 gives 1024 entries whatever
+  `rx_queue_size` says, older QEMU 256. CKTVIO and BOOTVE read it and lay
+  out the rings for it (avail ring at 16*N, used ring on the next page),
+  with room for up to 1024 entries.
   The OS loads at 0050:0000, and the loader runs at 9000:0000.
 * **QEMU details:**
   * virtio-net needs `-machine pc` and `disable-modern=on`.

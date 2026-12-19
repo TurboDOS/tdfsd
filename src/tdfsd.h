@@ -24,6 +24,7 @@
 #define LK_PIGGY 0x80
 #define LK_PIGGY_SEQ 0x40
 #define LK_ACKNOW 0x20 /* sender has more DATA queued: ACK at once */
+#define LK_HF_POLLED 0x01 /* HELLO flag: peer runs the link only during its own requests */
 #define LK_MAXFRAME 196   /* type + seq + payload + crc, unstuffed */
 #define LK_MAXMSG 184     /* largest TurboDOS message (MSGLEN 0xB8) */
 #define LK_RETRY_MS 500
@@ -127,6 +128,7 @@ struct link {
     int last_rx_seq;      /* -1 = none */
     int ack_pending;      /* -1 = none, else seq of a DATA not yet acknowledged */
     int peer_version;     /* from the peer's HELLO */
+    int peer_flags;       /* HELLO flags byte, LK_HF_* */
 
     /* transmit side */
     uint8_t txseq;
