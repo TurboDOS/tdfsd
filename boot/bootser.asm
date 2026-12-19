@@ -564,6 +564,8 @@ recv_frame:                     ; -> RXB, CX = length (type, seq, payload); CF=1
         ja .get
         cmp word [EFB + 14], 200 - 2
         ja .get
+        call for_me             ; only frames sent to our own address
+        jne .get
         mov si, EFB + 6         ; learn tdfsd's address
         mov di, peermac
         movsw
@@ -871,6 +873,8 @@ recv_frame:                     ; -> RXB, CX = length (type, seq, payload); CF=1
         ja .get
         cmp word [EFB + 14], 200 - 2
         ja .get
+        call for_me             ; only frames sent to our own address
+        jne .get
         mov si, EFB + 6         ; learn tdfsd's address
         mov di, peermac
         movsw
@@ -886,6 +890,16 @@ recv_frame:                     ; -> RXB, CX = length (type, seq, payload); CF=1
         clc
         ret
 
+%endif
+
+%ifdef ETHER
+; ZF=1 if the frame in EFB is addressed to mymac. tdfsd always answers by
+; unicast, so a broadcast (another slave's HELLO) is never taken for it.
+for_me: mov si, EFB
+        mov di, mymac
+        mov cx, 3
+        repe cmpsw
+        ret
 %else
 recv_frame:                     ; -> RXB, CX = length without CRC; CF=1 timeout
         xor cx, cx              ; CX = bytes stored, -1 = not in a frame

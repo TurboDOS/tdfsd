@@ -563,6 +563,15 @@ __L:	PUSH	CX
 	ADD	AX,=18
 	CMP	AX,CX
 	JA	__RP
+	MOV	AX,RXPKT		; only frames sent to our own address:
+	CMP	AX,MYMAC		; tdfsd answers by unicast, so a
+	JNZ	__RP			; broadcast is another slave
+	MOV	AX,RXPKT+2
+	CMP	AX,MYMAC+2
+	JNZ	__RP
+	MOV	AX,RXPKT+4
+	CMP	AX,MYMAC+4
+	JNZ	__RP
 	MOV	SI,&RXPKT+6		; learn tdfsd's address
 	MOV	DI,&PEERMC
 	MOV	CX,=6
