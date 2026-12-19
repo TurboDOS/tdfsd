@@ -1,0 +1,210 @@
+# Connecting a TurboDOS slave to tdfsd
+
+A slave can reach tdfsd in three ways: a serial link, an NE2000 Ethernet card
+or a virtio-net card. Each way has its own system file and boot image. One
+tdfsd can serve all of them at once, because every boot loader asks for its
+own system file by suffix.
+
+| Method | System | Boot image | Boots over | QEMU machine |
+|---|---|---|---|---|
+| Serial | `OSSLAVEQ.SYS` | `tdosboot.img` | serial | `isapc` |
+| NE2000 | `OSSLAVEN.SYS` | `tdosbootN.img` | serial | `isapc` |
+| NE2000, Ethernet boot | `OSSLAVEN.SYS` | `tdosbootE.img` | NE2000 | `isapc` |
+| virtio-net | `OSSLAVEV.SYS` | `tdosbootV.img` | serial | `pc` |
+| virtio-net, virtio boot | `OSSLAVEV.SYS` | `tdosbootW.img` | virtio-net | `pc` |
+
+In every case COM1 is the TurboDOS console. The slave boots to the `0A}`
+prompt, and A: is the first `drive` line of the config.
+
+## Building the pieces
+
+```sh
+make                                          # tdfsd
+scripts/sysgen.sh /path/to/sysgen/tools build Q   # OSSLAVEQ.SYS (serial)
+scripts/sysgen.sh /path/to/sysgen/tools build N   # OSSLAVEN.SYS (NE2000)
+scripts/sysgen.sh /path/to/sysgen/tools build V   # OSSLAVEV.SYS (virtio-net)
+for s in Q N E V W; do scripts/build-boot.sh build $s; done   # boot images
+```
+
+sysgen.sh needs the TurboDOS tools and the emu2 emulator (see the README,
+"Building"). Copy each `OSSLAVEx.SYS` you use into tdfsd's `sysdir`.
+
+The examples share this base config, `/srv/tdos/tdfsd.conf`:
+
+```
+node     = 0x0101
+sysdir   = /srv/tdos/sys          # OSSLAVEQ.SYS, OSSLAVEN.SYS, OSSLAVEV.SYS
+sysdrive = A
+drive A  = /srv/tdos/A            # TurboDOS commands
+drive B  = /srv/tdos/B
+```
+
+Start tdfsd with `./tdfsd -c /srv/tdos/tdfsd.conf -v` and leave it running.
+
+## 1. Serial
+
+### In QEMU
+
+QEMU connects the slave's COM2 to tdfsd's TCP port. Add to the config:
+
+```
+listen = 127.0.0.1:7010
+```
+
+Then boot the slave:
+
+```sh
+scripts/run-qemu.sh build/tdosboot.img 7010
+```
+
+This is the same as the following command. On QEMU before 9.2, write
+`reconnect=1` in place of `reconnect-ms=1000`:
+
+```sh
+qemu-system-i386 -machine isapc -cpu 486 -m 4 -display none \
+    -drive file=build/tdosboot.img,format=raw,if=floppy -boot a \
+    -serial mon:stdio \
+    -chardev socket,id=tdfs,host=127.0.0.1,port=7010,reconnect-ms=1000,nodelay=on \
+    -serial chardev:tdfs
+```
+
+Keep `nodelay=on`. Without it, every message waits about 40 ms. Press
+Ctrl-A X to quit QEMU.
+
+### On a real serial line
+
+Connect the TurboDOS machine's COM2 to a serial port on the Linux machine,
+with a null-modem cable. Then add to the config:
+
+```
+tty = /dev/ttyS0 115200           # add rtscts for hardware flow control
+listen = none                     # only if you want no TCP at all
+```
+
+Or give the line on the command line: `./tdfsd -c ... -y /dev/ttyS0:115200`.
+Each serial line serves one machine. tdfsd reopens the line if it goes away.
+The machine boots from a floppy that holds `tdosboot.img`. The loader drives
+the UART at 0x2F8 (COM2) at 115200 baud. Its port is a patch word at offset
+2040 of `bootser.bin`.
+
+## 2. NE2000 (Ethernet)
+
+### In QEMU, booting over serial
+
+QEMU sends each Ethernet frame to tdfsd as a UDP datagram (`-netdev dgram`).
+Add to the config:
+
+```
+listen = 127.0.0.1:7010           # for the boot download
+ether  = udp:127.0.0.1:7011
+```
+
+Then boot:
+
+```sh
+scripts/run-qemu.sh build/tdosbootN.img 7010 7011
+```
+
+The download runs over COM2. After that, the system talks to tdfsd over the
+NE2000 only. The card is `ne2k_isa` at I/O 0x300 (IRQ 9, which is not used).
+
+### In QEMU, booting over Ethernet
+
+```sh
+scripts/run-qemu.sh build/tdosbootE.img 7010 7011
+```
+
+This machine has no need for the serial link, and `listen` may be left out.
+run-qemu.sh still adds COM2, which does no harm. Without the script:
+
+```sh
+qemu-system-i386 -machine isapc -cpu 486 -m 4 -display none \
+    -drive file=build/tdosbootE.img,format=raw,if=floppy -boot a \
+    -serial mon:stdio \
+    -netdev dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=7012,remote.type=inet,remote.host=127.0.0.1,remote.port=7011 \
+    -device ne2k_isa,netdev=n0,iobase=0x300,irq=9,mac=52:54:00:00:01:01
+```
+
+Give each slave its own `mac` and its own `local.port`. tdfsd treats each
+MAC address as a separate machine.
+
+### On a real network
+
+tdfsd reads and writes raw Ethernet frames (EtherType 0x88B5) on a real
+interface. Add to the config:
+
+```
+ether = eth0
+```
+
+tdfsd needs CAP_NET_RAW for that: run it as root, or give it the capability
+once with `sudo setcap cap_net_raw+ep ./tdfsd`. It uses the interface's own
+MAC address. The machine needs an NE2000-compatible card at I/O 0x300 in
+8-bit mode, and it must be on the same Ethernet segment, because the frames
+are not IP and are not routed. Boot it from a floppy that holds
+`tdosbootE.img`. If the card is at another address, change the NEBASE patch
+word at offset 2038 of `bootserE.bin` and NEBASE in CKTNE2. This has been
+tested on QEMU's `lo` and `ne2k_isa` only, not yet on real hardware.
+
+## 3. virtio-net (QEMU only)
+
+virtio-net needs `-machine pc`, because it is a PCI device. It also needs
+`disable-modern=on`, because the driver speaks the legacy virtio interface.
+The tdfsd side is the same as for the NE2000:
+
+```
+listen = 127.0.0.1:7010           # only for tdosbootV.img
+ether  = udp:127.0.0.1:7011
+```
+
+### Booting over serial
+
+```sh
+VIRTIO=1 scripts/run-qemu.sh build/tdosbootV.img 7010 7011
+```
+
+### Booting over virtio-net
+
+```sh
+VIRTIO=1 scripts/run-qemu.sh build/tdosbootW.img 7010 7011
+```
+
+Without the script:
+
+```sh
+qemu-system-i386 -machine pc -cpu 486 -m 4 -display none \
+    -drive file=build/tdosbootW.img,format=raw,if=floppy -boot a \
+    -serial mon:stdio \
+    -netdev dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=7012,remote.type=inet,remote.host=127.0.0.1,remote.port=7011 \
+    -device virtio-net-pci,netdev=n0,disable-modern=on,mac=52:54:00:00:02:01
+```
+
+The driver keeps its rings at physical 0x90000-0x9C7FF, and the boot loader
+keeps its rings at 0x80000-0x88FFF. `OSSLAVEV.SYS` leaves that memory out of
+TurboDOS's memory table.
+
+## Serving everything at once
+
+```
+listen = 127.0.0.1:7010
+ether  = udp:127.0.0.1:7011
+#ether = eth0                     # a second ether line adds real machines
+#tty   = /dev/ttyS0 115200
+```
+
+With `sysdir` holding all three system files, one tdfsd serves serial,
+NE2000 and virtio slaves side by side. tdfsd supports up to 4 `ether` lines
+and 8 `tty` lines.
+
+## Speed
+
+These are times for a 600 KB COPY in QEMU without KVM, using link protocol
+version 2:
+
+| Method | 600 KB COPY |
+|---|---|
+| Serial (TCP) | about 17 s |
+| NE2000 | about 1.8 s |
+| virtio-net | about 1.8 s |
+
+On the Ethernet cards, most of the time goes to the emulated guest itself.

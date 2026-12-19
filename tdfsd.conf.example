@@ -20,8 +20,9 @@ drive B = /srv/tdos/B
 #spooldir = /srv/tdos/spool
 #printer A = lpr -P office
 
-# Ethernet transport for the NE2000 system (OSSLAVEN.SYS, suffix N):
-#suffix = N
-#ether = udp:127.0.0.1:7011     # QEMU -netdev dgram
+# Ethernet transport for the NE2000 (OSSLAVEN.SYS) and virtio-net
+# (OSSLAVEV.SYS) systems. Each boot loader asks for its own suffix, so one
+# tdfsd serves all of them. Examples: docs/connecting.md
+#ether = udp:127.0.0.1:7011     # QEMU -netdev dgram (NE2000 or virtio-net)
 #ether = eth0                   # real NE2000 machines (needs CAP_NET_RAW)
 #mac = 02:00:54:44:46:53        # tdfsd's address on udp ports

@@ -11,6 +11,11 @@ TurboDOS slave in QEMU            Linux
   console on COM1
 ```
 
+Besides the serial link, the slave can use an NE2000 or a virtio-net card.
+[docs/connecting.md](docs/connecting.md) has a tdfsd config and a QEMU
+command line for each method, as well as for real serial lines and real
+NE2000 machines.
+
 The plan, with the reasoning behind it, is the "TurboDOS Linux file server
 plan" document in the project. The wire protocol is in
 [docs/link-protocol.md](docs/link-protocol.md).
@@ -155,6 +160,7 @@ is handed to Linux as soon as it is queued.
 | `scripts/` | `build-boot.sh`, `sysgen.sh`, `run-qemu.sh` |
 | `tests/` | `test_link.py` (protocol), `test_fs.py` (file functions), `test_ether.py` (Ethernet transport, UDP and raw on `lo`), `peer.py` (Python requester), `qemu_smoke.py` (boot and restart), `qemu_gate.py` (phase 2 commands in QEMU), `qemu_gate3.py` (build in the slave, two slaves and a lock), `qemu_gate4.py` (printing, serial line), `randtest.asm` / `locktest.asm` / `lsttest.asm` (test programs, built with `build-cmd.sh`) |
 | `docs/link-protocol.md` | link protocol |
+| `docs/connecting.md` | how to connect a slave: serial, NE2000, virtio-net (configs and QEMU commands) |
 
 ## Building
 
@@ -191,6 +197,9 @@ QEMU before 9.2 spells the option `reconnect=1`; the script picks the right
 one. Keep `nodelay=on`: without it Nagle's algorithm and delayed ACKs add
 about 40 ms to every message, which makes file transfers about 8 times
 slower.
+
+For the NE2000 and virtio-net transports, booting over Ethernet, real serial
+lines and real networks, see [docs/connecting.md](docs/connecting.md).
 
 ## Testing
 
