@@ -12,6 +12,7 @@ src/%.o: src/%.c src/tdfsd.h
 test: tdfsd
 	python3 tests/test_link.py
 	python3 tests/test_fs.py
+	python3 tests/test_ether.py
 
 clean:
 	rm -f tdfsd src/*.o

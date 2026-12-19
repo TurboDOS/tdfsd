@@ -1,7 +1,7 @@
 """Phase 3 gate: a TurboDOS build inside the slave, and two slaves sharing a
 locked record.
 
-    python3 tests/qemu_gate3.py TOOLDIR
+    python3 tests/qemu_gate3.py TOOLDIR [--ne2k]
 
 TOOLDIR holds TASM.CMD, TLINK.CMD and the distribution .O modules (STDSLAVE.O
 included) serialized for this TLINK, as for scripts/sysgen.sh.  The script:
@@ -14,6 +14,9 @@ included) serialized for this TLINK, as for scripts/sysgen.sh.  The script:
      record 1 of LK.DAT, slave 2 sees 08 for lock and write of that record and
      00 for record 2, then waits on the lock in suspend mode until slave 1
      lets go.
+
+With --ne2k both slaves boot OSSLAVEN.SYS and run over the NE2000 transport
+(the system built in step 1 is still the serial OSSLAVEQ.SYS).
 """
 import glob
 import os
@@ -24,19 +27,16 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from qemu_smoke import Console, free_port  # noqa: E402
+from qemu_smoke import Console, free_port, slave_qemu_args, system_file, transport_conf  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def qemu(lport, cport):
-    return subprocess.Popen([
-        "qemu-system-i386", "-machine", "isapc", "-cpu", "486", "-m", "4", "-display", "none",
-        "-drive", "file=%s,format=raw,if=floppy,snapshot=on" % os.path.join(ROOT, "build", "tdosboot.img"),
-        "-boot", "a", "-monitor", "none",
-        "-serial", "tcp:127.0.0.1:%d,server=on,wait=off" % cport,
-        "-chardev", "socket,id=tdfs,host=127.0.0.1,port=%d,reconnect=1,nodelay=on" % lport,
-        "-serial", "chardev:tdfs"])
+EPORT = free_port() if "--ne2k" in sys.argv else None
+
+
+def qemu(lport, cport, index=0):
+    return subprocess.Popen(slave_qemu_args(cport, lport, EPORT, index))
 
 
 def main():
@@ -52,11 +52,12 @@ def main():
         shutil.copy(os.path.join(ROOT, "turbodos", m), b)
     subprocess.check_call([os.path.join(ROOT, "tests", "build-cmd.sh"), "locktest"], stdout=subprocess.DEVNULL)
     shutil.copy(os.path.join(ROOT, "build", "LOCKTEST.CMD"), a)
-    shutil.copy(os.path.join(ROOT, "build", "OSSLAVEQ.SYS"), sysdir)
+    shutil.copy(system_file(EPORT), sysdir)
     lport = free_port()
     conf = os.path.join(tmp, "tdfsd.conf")
     with open(conf, "w") as f:
         f.write("listen = 127.0.0.1:%d\nsysdir = %s\ndrive A = %s\ndrive B = %s\n" % (lport, sysdir, a, b))
+        f.write(transport_conf(EPORT))
     log = open(os.path.join(tmp, "tdfsd.log"), "w")
     td = subprocess.Popen([os.path.join(ROOT, "tdfsd"), "-c", conf, "-v"], stderr=log)
     time.sleep(0.3)
@@ -95,7 +96,7 @@ def main():
 
         # 2. two slaves, one locked record
         c2p = free_port()
-        procs.append(qemu(lport, c2p))
+        procs.append(qemu(lport, c2p, 1))
         con2 = Console(c2p)
         con2.read_until("}", 60)
         run(con1, "A:")

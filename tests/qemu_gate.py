@@ -1,6 +1,6 @@
 """Phase 2 gate: run TurboDOS commands in the QEMU slave against tdfsd drives.
 
-    python3 tests/qemu_gate.py CMDDIR
+    python3 tests/qemu_gate.py CMDDIR [--ne2k]
 
 CMDDIR holds the TurboDOS .CMD files (DIR, TYPE, COPY, RENAME, DELETE, SET,
 SHOW ...).  The script builds a scratch A: (the .CMD files, a text file, a
@@ -11,7 +11,8 @@ build/tdosboot.img and build/OSSLAVEQ.SYS, then runs:
   COPY into user area 3, RENAME, SET ;+R / ;-R, DELETE (refused, then done),
   SHOW, SET ;+G and TYPE from user 3, and RANDTEST on B:.
 
-Every copy is compared byte-for-byte with the host files.
+Every copy is compared byte-for-byte with the host files.  With --ne2k the
+slave boots OSSLAVEN.SYS and runs everything over the NE2000 transport.
 """
 import glob
 import os
@@ -23,13 +24,14 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from qemu_smoke import Console, free_port  # noqa: E402
+from qemu_smoke import Console, free_port, slave_qemu_args, system_file, transport_conf  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def main():
     cmddir = sys.argv[1]
+    eport = free_port() if "--ne2k" in sys.argv else None
     tmp = tempfile.mkdtemp(prefix="tdfsd-gate-")
     a, b, sysdir = (os.path.join(tmp, d) for d in ("A", "B", "sys"))
     for d in (a, b, sysdir):
@@ -38,7 +40,7 @@ def main():
         shutil.copy(f, a)
     subprocess.check_call([os.path.join(ROOT, "tests", "build-randtest.sh")], stdout=subprocess.DEVNULL)
     shutil.copy(os.path.join(ROOT, "build", "RANDTEST.CMD"), a)
-    shutil.copy(os.path.join(ROOT, "build", "OSSLAVEQ.SYS"), sysdir)
+    shutil.copy(system_file(eport), sysdir)
     with open(os.path.join(a, "BIG.DAT"), "wb") as f:
         f.write(b"".join(struct.pack("<I", i) * 32 for i in range(4800)))
     with open(os.path.join(a, "LINUX.TXT"), "wb") as f:
@@ -47,17 +49,12 @@ def main():
     conf = os.path.join(tmp, "tdfsd.conf")
     with open(conf, "w") as f:
         f.write("listen = 127.0.0.1:%d\nsysdir = %s\ndrive A = %s\ndrive B = %s\n" % (lport, sysdir, a, b))
+        f.write(transport_conf(eport))
     logpath = os.path.join(tmp, "tdfsd.log")
     log = open(logpath, "w")
     td = subprocess.Popen([os.path.join(ROOT, "tdfsd"), "-c", conf, "-v"], stderr=log)
     time.sleep(0.3)
-    qemu = subprocess.Popen([
-        "qemu-system-i386", "-machine", "isapc", "-cpu", "486", "-m", "4", "-display", "none",
-        "-drive", "file=%s,format=raw,if=floppy" % os.path.join(ROOT, "build", "tdosboot.img"),
-        "-boot", "a", "-monitor", "none",
-        "-serial", "tcp:127.0.0.1:%d,server=on,wait=off" % cport,
-        "-chardev", "socket,id=tdfs,host=127.0.0.1,port=%d,reconnect=1,nodelay=on" % lport,
-        "-serial", "chardev:tdfs"])
+    qemu = subprocess.Popen(slave_qemu_args(cport, lport, eport))
     failures = []
     con = None
 

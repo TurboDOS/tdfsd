@@ -7,7 +7,7 @@
 ; stores the records from 0050:0000 upward and jumps to 0050:0000 with AL =
 ; system drive.
 ;
-; Build: nasm -f bin -o bootser.bin bootser.asm
+; Build: nasm -f bin -o bootser.bin bootser.asm  (-DSUFX="'N'" for OSSLAVEN.SYS)
 ;
 ; Patch points (fixed offsets at the end of the 2 KB image):
 ;   SUFFIX  download suffix character (default 'Q')
@@ -362,5 +362,8 @@ deadline: dw 0
 
         times 2040 - ($ - $$) db 0
 COMBASE: dw 0x2F8
-SUFFIX:  db 'Q'
+%ifndef SUFX
+%define SUFX 'Q'
+%endif
+SUFFIX:  db SUFX
         times 2048 - ($ - $$) db 0

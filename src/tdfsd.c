@@ -24,6 +24,9 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <termios.h>
+#include <net/if.h>
+#include <netpacket/packet.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -37,6 +40,9 @@ static struct link *links[MAXLINKS];
 static int link_tty[MAXLINKS];          /* index+1 into cfg.tty, 0 = TCP */
 static int tty_link[8];                 /* link slot+1 for each tty, 0 = closed */
 static uint64_t tty_retry[8];
+static int ether_fd[4];
+static uint8_t ether_mac[4][6];
+static int ether_ifindex[4];
 static int tty_failed[8];
 static int next_link_id = 1;
 
@@ -181,6 +187,9 @@ static int open_tty(int n)
  *   drive A = /srv/tdos/A
  *   drive C = /srv/tdos/C ro      (read-only)
  *   tty = /dev/ttyS0 115200 [rtscts] (a real serial line; repeatable)
+ *   ether = udp:127.0.0.1:7011    (Ethernet frames in UDP: QEMU -netdev dgram)
+ *   ether = eth0                  (raw Ethernet, EtherType 0x88B5; needs CAP_NET_RAW)
+ *   mac = 02:00:54:44:46:53       (tdfsd's address on udp ports)
  *   spooldir = /srv/tdos/spool    (finished print jobs)
  *   printer A = lpr -P office     (optional: pipe each job of printer A)
  */
@@ -230,6 +239,20 @@ static void read_config(const char *path, int must_exist)
                 fprintf(stderr, "%s:%d: bad tty line\n", path, ln);
                 exit(2);
             }
+        } else if (!strcasecmp(k, "ether")) {
+            if (cfg.nether >= 4) {
+                fprintf(stderr, "%s:%d: at most 4 ether lines\n", path, ln);
+                exit(2);
+            }
+            snprintf(cfg.ether[cfg.nether++], sizeof(cfg.ether[0]), "%s", v);
+        } else if (!strcasecmp(k, "mac")) {
+            unsigned m[6];
+            if (sscanf(v, "%x:%x:%x:%x:%x:%x", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) != 6) {
+                fprintf(stderr, "%s:%d: bad mac\n", path, ln);
+                exit(2);
+            }
+            for (int i = 0; i < 6; i++)
+                cfg.mac[i] = (uint8_t)m[i];
         } else if (!strcasecmp(k, "spooldir"))
             snprintf(cfg.spooldir, sizeof(cfg.spooldir), "%s", v);
         else if (!strncasecmp(k, "printer", 7)) {
@@ -287,13 +310,153 @@ static int open_listener(void)
     return fd;
 }
 
+/* Open Ethernet port N: "udp:HOST:PORT" (frames inside UDP datagrams, as
+ * QEMU's -netdev dgram sends them) or an interface name (AF_PACKET). */
+static int open_ether(int n)
+{
+    const char *spec = cfg.ether[n];
+    if (!strncasecmp(spec, "udp:", 4)) {
+        char host[200];
+        snprintf(host, sizeof(host), "%s", spec + 4);
+        char *c = strrchr(host, ':');
+        if (!c) {
+            fprintf(stderr, "tdfsd: ether %s: expected udp:HOST:PORT\n", spec);
+            exit(2);
+        }
+        *c = 0;
+        struct addrinfo hints = {0}, *res;
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_DGRAM;
+        hints.ai_flags = AI_PASSIVE;
+        if (getaddrinfo(host[0] ? host : NULL, c + 1, &hints, &res)) {
+            fprintf(stderr, "tdfsd: ether %s: bad address\n", spec);
+            exit(2);
+        }
+        int fd = socket(res->ai_family, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (fd < 0 || bind(fd, res->ai_addr, res->ai_addrlen) < 0) {
+            fprintf(stderr, "tdfsd: ether %s: %s\n", spec, strerror(errno));
+            exit(1);
+        }
+        freeaddrinfo(res);
+        memcpy(ether_mac[n], cfg.mac, 6);
+        return fd;
+    }
+    int fd = socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, htons(ETH_TDFS));
+    if (fd < 0) {
+        fprintf(stderr, "tdfsd: ether %s: %s (raw Ethernet needs CAP_NET_RAW)\n", spec, strerror(errno));
+        exit(1);
+    }
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", spec);
+    if (ioctl(fd, SIOCGIFINDEX, &ifr) < 0) {
+        fprintf(stderr, "tdfsd: ether %s: %s\n", spec, strerror(errno));
+        exit(1);
+    }
+    ether_ifindex[n] = ifr.ifr_ifindex;
+    if (ioctl(fd, SIOCGIFHWADDR, &ifr) == 0)
+        memcpy(ether_mac[n], ifr.ifr_hwaddr.sa_data, 6);
+    struct sockaddr_ll sll;
+    memset(&sll, 0, sizeof(sll));
+    sll.sll_family = AF_PACKET;
+    sll.sll_protocol = htons(ETH_TDFS);
+    sll.sll_ifindex = ether_ifindex[n];
+    if (bind(fd, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
+        fprintf(stderr, "tdfsd: ether %s: %s\n", spec, strerror(errno));
+        exit(1);
+    }
+    return fd;
+}
+
+static void close_link(int i, const char *why);
+
+/* A frame arrived on Ethernet port N: find or make the peer's link. */
+static void ether_input(int n, uint64_t now)
+{
+    for (int burst = 0; burst < 64; burst++) {
+        uint8_t f[2048];
+        struct sockaddr_storage sa;
+        socklen_t sl = sizeof(sa);
+        ssize_t r = recvfrom(ether_fd[n], f, sizeof(f), 0, (struct sockaddr *)&sa, &sl);
+        if (r < 0)
+            return;
+        if (r < ETH_HDR + ETH_LINKHDR || f[12] != (ETH_TDFS >> 8) || f[13] != (ETH_TDFS & 0xFF))
+            continue;
+        static const uint8_t bcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+        if (memcmp(f, ether_mac[n], 6) && memcmp(f, bcast, 6))
+            continue;
+        const uint8_t *src = f + 6;
+        if (!memcmp(src, ether_mac[n], 6))
+            continue; /* our own frame */
+        if (ether_ifindex[n] && ((struct sockaddr_ll *)&sa)->sll_pkttype == PACKET_OUTGOING)
+            continue;
+        int slot = -1;
+        for (int i = 0; i < MAXLINKS; i++) {
+            struct link *lk = links[i];
+            if (lk && lk->fd < 0 && lk->pkt_port == n && !memcmp(lk->peer_mac, src, 6) &&
+                (ether_ifindex[n] || (lk->pkt_alen == sl && !memcmp(lk->pkt_addr, &sa, sl)))) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            for (int i = 0; i < MAXLINKS && slot < 0; i++)
+                if (!links[i])
+                    slot = i;
+            if (slot < 0) { /* reuse the quietest Ethernet link idle for 30 s */
+                uint64_t oldest = now;
+                for (int i = 0; i < MAXLINKS; i++)
+                    if (links[i]->fd < 0 && links[i]->pkt_last + 30000 < now && links[i]->pkt_last < oldest) {
+                        oldest = links[i]->pkt_last;
+                        slot = i;
+                    }
+                if (slot < 0) {
+                    logmsg(0, "too many links, ignoring %02X:%02X:%02X:%02X:%02X:%02X", src[0], src[1], src[2],
+                           src[3], src[4], src[5]);
+                    continue;
+                }
+                close_link(slot, "replaced by a new Ethernet peer");
+            }
+            struct link *lk = calloc(1, sizeof(*lk));
+            char peer[96];
+            snprintf(peer, sizeof(peer), "%s/%02X:%02X:%02X:%02X:%02X:%02X", cfg.ether[n], src[0], src[1], src[2],
+                     src[3], src[4], src[5]);
+            link_init(lk, -1, next_link_id++, peer);
+            lk->pkt_fd = ether_fd[n];
+            lk->pkt_port = n;
+            memcpy(lk->peer_mac, src, 6);
+            memcpy(lk->my_mac, ether_mac[n], 6);
+            if (ether_ifindex[n]) {
+                struct sockaddr_ll sll;
+                memset(&sll, 0, sizeof(sll));
+                sll.sll_family = AF_PACKET;
+                sll.sll_protocol = htons(ETH_TDFS);
+                sll.sll_ifindex = ether_ifindex[n];
+                sll.sll_halen = 6;
+                memcpy(sll.sll_addr, src, 6);
+                memcpy(lk->pkt_addr, &sll, sizeof(sll));
+                lk->pkt_alen = sizeof(sll);
+            } else {
+                memcpy(lk->pkt_addr, &sa, sl);
+                lk->pkt_alen = sl;
+            }
+            links[slot] = lk;
+            logmsg(0, "link %d: Ethernet peer %s", lk->id, peer);
+            link_start(lk, now);
+        }
+        links[slot]->pkt_last = now;
+        link_input_packet(links[slot], f + ETH_HDR, (int)r - ETH_HDR, now);
+    }
+}
+
 static void close_link(int i, const char *why)
 {
     struct link *lk = links[i];
     logmsg(0, "link %d: %s closed (%s); %lu frames in, %lu out, %lu bad", lk->id, lk->peername, why,
            lk->rx_frames, lk->tx_frames, lk->bad_frames);
     msg_link_reset(lk, why);
-    close(lk->fd);
+    if (lk->fd >= 0)
+        close(lk->fd);
     link_free(lk);
     free(lk);
     links[i] = NULL;
@@ -330,6 +493,7 @@ int main(int argc, char **argv)
     snprintf(cfg.listen_host, sizeof(cfg.listen_host), "127.0.0.1");
     cfg.listen_port = 7010;
     cfg.node = 0x0101;
+    memcpy(cfg.mac, (const uint8_t[]){0x02, 0x00, 0x54, 0x44, 0x46, 0x53}, 6);
     cfg.suffix = 'Q';
     snprintf(cfg.sysdir, sizeof(cfg.sysdir), ".");
 
@@ -393,15 +557,21 @@ int main(int argc, char **argv)
         lfd = open_listener();
         logmsg(0, "tdfsd listening on %s:%d, node 0x%04X, slave images in %s", cfg.listen_host,
                cfg.listen_port, cfg.node, cfg.sysdir);
-    } else if (!cfg.ntty) {
-        fprintf(stderr, "tdfsd: listen = none and no serial lines: nothing to serve\n");
+    } else if (!cfg.ntty && !cfg.nether) {
+        fprintf(stderr, "tdfsd: listen = none and no serial or Ethernet ports: nothing to serve\n");
         return 2;
     } else
-        logmsg(0, "tdfsd on serial lines only, node 0x%04X, slave images in %s", cfg.node, cfg.sysdir);
+        logmsg(0, "tdfsd without TCP, node 0x%04X, slave images in %s", cfg.node, cfg.sysdir);
+
+    for (int e = 0; e < cfg.nether; e++) {
+        ether_fd[e] = open_ether(e);
+        logmsg(0, "Ethernet port %s, address %02X:%02X:%02X:%02X:%02X:%02X", cfg.ether[e], ether_mac[e][0],
+               ether_mac[e][1], ether_mac[e][2], ether_mac[e][3], ether_mac[e][4], ether_mac[e][5]);
+    }
 
     for (;;) {
-        struct pollfd pfd[MAXLINKS + 1];
-        int idx[MAXLINKS + 1];
+        struct pollfd pfd[MAXLINKS + 8];
+        int idx[MAXLINKS + 8];
         int n = 0;
         uint64_t now = now_ms(), deadline = UINT64_MAX;
 
@@ -443,9 +613,20 @@ int main(int argc, char **argv)
             pfd[n].events = POLLIN;
             idx[n++] = -1;
         }
+        for (int e = 0; e < cfg.nether; e++) {
+            pfd[n].fd = ether_fd[e];
+            pfd[n].events = POLLIN;
+            idx[n++] = -2 - e;
+        }
         for (int i = 0; i < MAXLINKS; i++) {
             if (!links[i])
                 continue;
+            uint64_t d0 = link_next_deadline(links[i]);
+            if (links[i]->fd < 0) {
+                if (d0 < deadline)
+                    deadline = d0;
+                continue;
+            }
             pfd[n].fd = links[i]->fd;
             pfd[n].events = POLLIN | (links[i]->olen ? POLLOUT : 0);
             idx[n++] = i;
@@ -468,6 +649,10 @@ int main(int argc, char **argv)
         for (int k = 0; k < n; k++) {
             if (!pfd[k].revents)
                 continue;
+            if (idx[k] <= -2) {
+                ether_input(-2 - idx[k], now);
+                continue;
+            }
             if (idx[k] < 0) {
                 struct sockaddr_storage sa;
                 socklen_t sl = sizeof(sa);

@@ -30,6 +30,12 @@
 #define LK_MAXPINGS 3
 #define LK_TXQ 160 /* a 128-record read is queued at once */
 
+/* Ethernet transport (docs/link-protocol.md, "Ethernet"): the same frames
+ * without stuffing and CRC, after a 14-byte header with this EtherType. */
+#define ETH_TDFS 0x88B5
+#define ETH_HDR 14
+#define ETH_LINKHDR 4 /* payload length (word), type, seq */
+
 /* ---- TurboDOS message layout (offsets without the 4 linkage bytes) ----- */
 
 #define M_LEN 0x00 /* MSGLEN */
@@ -79,6 +85,9 @@ struct config {
         int baud;
         int rtscts;
     } tty[8];
+    int nether;           /* Ethernet ports: ether = udp:HOST:PORT | IFNAME */
+    char ether[4][256];
+    uint8_t mac[6];       /* tdfsd's Ethernet address */
     char spooldir[1024];  /* finished print jobs; default <sysdir>/spool */
     char printer_cmd[16][1024]; /* command each job is piped into, "" = none */
 };
@@ -95,7 +104,14 @@ struct txmsg {
 };
 
 struct link {
-    int fd;
+    int fd;               /* byte stream (TCP, tty); -1 for an Ethernet link */
+    int pkt_fd;           /* Ethernet links: the shared port socket */
+    int pkt_port;         /* index into cfg.ether */
+    uint8_t peer_mac[6];
+    uint8_t my_mac[6];
+    uint8_t pkt_addr[128]; /* sockaddr the peer's frames come from */
+    unsigned pkt_alen;
+    uint64_t pkt_last;     /* last frame from this peer */
     int id;
     char peername[64];
 
@@ -146,6 +162,7 @@ void link_timer(struct link *lk, uint64_t now);
 uint64_t link_next_deadline(struct link *lk);
 int link_send_msg(struct link *lk, const uint8_t *msg, int len, uint64_t now);
 void link_start(struct link *lk, uint64_t now);
+void link_input_packet(struct link *lk, const uint8_t *frame, int n, uint64_t now);
 
 /* msg.c */
 void msg_receive(struct link *lk, uint8_t *msg, int len, uint64_t now);

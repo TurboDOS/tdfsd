@@ -1,9 +1,19 @@
 #!/bin/sh
 # Boot the diskless TurboDOS slave in QEMU. tdfsd must already be running.
-#   scripts/run-qemu.sh [BOOTIMG] [TDFSD_PORT]
+#   scripts/run-qemu.sh [BOOTIMG] [TDFSD_PORT] [ETHER_PORT [MAC]]
 # COM1 (the TurboDOS console) is this terminal; Ctrl-A X quits QEMU.
+# With ETHER_PORT the machine gets an NE2000 (ne2k_isa, 0x300) whose frames
+# go as UDP datagrams to tdfsd's "ether = udp:127.0.0.1:ETHER_PORT"; boot
+# build/tdosbootN.img (OSSLAVEN.SYS) to use it.
 img=${1:-build/tdosboot.img}
 port=${2:-7010}
+eport=$3
+mac=${4:-52:54:00:00:01:01}
+net=
+if [ -n "$eport" ]; then
+    lport=$(python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    net="-netdev dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=$lport,remote.type=inet,remote.host=127.0.0.1,remote.port=$eport -device ne2k_isa,netdev=n0,iobase=0x300,irq=9,mac=$mac"
+fi
 # nodelay=on matters: without it Nagle plus delayed ACKs add ~40 ms per
 # message.  QEMU 9.2 renamed the socket option reconnect=<s> to reconnect-ms=<ms>.
 set -- $(qemu-system-i386 --version | sed -n 's/.*version \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
@@ -16,4 +26,4 @@ exec qemu-system-i386 -machine isapc -cpu 486 -m 4 -display none \
     -drive file="$img",format=raw,if=floppy -boot a \
     -serial mon:stdio \
     -chardev socket,id=tdfs,host=127.0.0.1,port="$port",$rc,nodelay=on \
-    -serial chardev:tdfs
+    -serial chardev:tdfs $net

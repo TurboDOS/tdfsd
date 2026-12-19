@@ -1,0 +1,736 @@
+;
+;	CKTNE2.A - TurboDOS network circuit driver over an NE2000 (DP8390)
+;	Ethernet card, speaking the tdfsd link protocol in raw Ethernet
+;	frames (EtherType 0x88B5): no byte stuffing and no CRC (Ethernet has
+;	its own), otherwise the same DATA/ACK, HELLO and PING as CKTSER.
+;	See docs/link-protocol.md, "Ethernet".
+;
+;	Frame: dest(6) src(6) 88 B5 | length(word) type seq | payload
+;	padded to 60 bytes. HELLOs go to the broadcast address until a
+;	frame from tdfsd arrives; its source address is used from then on.
+;
+;	CKTIN_  initialisation, called from HDWNIT (interrupts disabled)
+;	CKTDR_  CL=0 receive a message into the buffer at DX
+;	        CL=1 send the message in the buffer at DX
+;	        AL=0 ok; AL=-1 with DX = address of the crashed peer
+;
+;	The card is used polled, 8-bit (DCR byte mode), no interrupt. The
+;	16K buffer: transmit pages 0x40-0x45, receive ring 0x46-0x7F.
+;	A dispatcher poll routine reads received frames, answers PING and
+;	HELLO, sends ACKs and watches the peer, as in CKTSER.
+;
+;	Timing comes from PCTICK# (50 Hz, module NITPC).
+;
+	MODULE	"CKTNE2"
+;
+F_DATA	==	1
+F_ACK	==	2
+F_HELLO	==	3
+F_PING	==	4
+F_PONG	==	5
+TMORTX	==	25			; ticks to wait for an ACK (500 ms)
+MAXTX	==	6			; sends before giving up
+TPING	==	100			; ticks of silence before a PING (2 s)
+THELLO	==	50			; ticks between HELLOs until answered
+MAXRX	==	196			; largest link frame (type, seq, payload)
+; DP8390 registers, page 0 (and page 1 where noted)
+NCR	==	0x00			; command
+NPSTRT	==	0x01			; page start / PAR0 (page 1)
+NPSTOP	==	0x02
+NBNRY	==	0x03
+NTPSR	==	0x04
+NTBCR0	==	0x05
+NTBCR1	==	0x06
+NISR	==	0x07			; ISR / CURR (page 1)
+NRSAR0	==	0x08
+NRSAR1	==	0x09
+NRBCR0	==	0x0A
+NRBCR1	==	0x0B
+NRCR	==	0x0C
+NTCR	==	0x0D
+NDCR	==	0x0E
+NIMR	==	0x0F
+NDATA	==	0x10			; data port (remote DMA)
+NRESET	==	0x1F
+TXPAGE	==	0x40
+RXSTRT	==	0x46
+RXSTOP	==	0x80
+;
+	LOC	Data#
+;
+NEBASE::WORD	0x300			; patch point: card I/O base
+PEERAD::WORD	0x0101			; patch point: address of tdfsd
+;
+HELPL:	BYTE	1,0			; HELLO payload: version 1, flags 0
+HELNOD::WORD	0x0100			; patch point: our address in HELLO
+MYBOOT:	WORD	0,0			; our boot id
+;
+RXSPH:	WORD	0			; message-received semaphore
+	WORD	RXSPH+2
+	WORD	RXSPH+2
+TXMX:	WORD	1			; one sender at a time
+	WORD	TXMX+2
+	WORD	TXMX+2
+POLND:	WORD	0,0,&POLL		; poll node (1.43 format)
+;
+MYMAC:	RES	6			; our Ethernet address (from the PROM)
+PEERMC:	BYTE	0xFF,0xFF,0xFF,0xFF,0xFF,0xFF	; tdfsd's, broadcast until known
+NXTPKT:	BYTE	RXSTRT+1		; next receive ring page to read
+RXHDR:	RES	4			; ring header: status, next page, length
+RXPKT:	RES	16			; Ethernet header and link length word
+RBUF:	RES	MAXRX+4			; type, seq, payload (follows RXPKT)
+TXBUF:	RES	18+MAXRX		; frame being sent
+SLOTF:	BYTE	0			; 0xFF = SLOT holds a message
+SLOT:	RES	MAXRX			; received message for the circuit process
+LASTRX:	BYTE	0xFF			; seq of last DATA accepted, 0xFF = none
+TXSEQ:	BYTE	0			; our DATA sequence bit
+ACKED:	BYTE	0			; 0xFF = current DATA acknowledged
+TRIES:	BYTE	0
+TXMSG:	WORD	0			; message being sent
+TXSTRT:	WORD	0			; tick when the current send started
+TXBUSY:	BYTE	0			; 0xFF = the card is in use by a sender
+ACKP:	BYTE	0xFF			; ACK to send (seq), 0xFF = none
+PONGP:	BYTE	0			; 0xFF = PONG to send
+PINGP:	BYTE	0			; 0xFF = PING to send
+HELLOP:	BYTE	0xFF			; HELLO to send (seq), 0xFF = none
+PEERUP:	BYTE	0			; 0xFF = peer answering
+PEERKN:	BYTE	0			; 0xFF = PEERBT is valid
+PEERBT:	WORD	0,0			; peer boot id
+CRASHF:	BYTE	0			; 0xFF = report peer crash to TurboDOS
+PINGT:	WORD	0			; tick of last frame received / PING
+PINGS:	BYTE	0			; PINGs sent without an answer
+HELLOT:	WORD	0			; tick of last HELLO sent
+;
+;	Card set-up: (register, value) pairs, 0xFF ends
+;
+NETAB1:	BYTE	NCR,0x21		; page 0, stop, no DMA
+	BYTE	NDCR,0x48		; byte transfers, normal, FIFO 8
+	BYTE	NRBCR0,0,NRBCR1,0
+	BYTE	NRCR,0x20		; monitor while setting up
+	BYTE	NTCR,0x02		; internal loopback
+	BYTE	NTPSR,TXPAGE
+	BYTE	NPSTRT,RXSTRT,NBNRY,RXSTRT,NPSTOP,RXSTOP
+	BYTE	NISR,0xFF,NIMR,0	; clear, no interrupts
+	BYTE	NRSAR0,0,NRSAR1,0	; read the station PROM:
+	BYTE	NRBCR0,12,NRBCR1,0	; 12 bytes (each address byte twice)
+	BYTE	NCR,0x0A		; remote read, stop
+	BYTE	0xFF
+NETAB2:	BYTE	NCR,0x22		; page 0, start
+	BYTE	NRCR,0x04		; accept broadcasts and our address
+	BYTE	NTCR,0x00		; normal transmit
+	BYTE	NISR,0xFF
+	BYTE	0xFF
+;
+	LOC	Code#
+;
+;	Initialisation
+;
+CKTIN_::
+	PUSH	ES
+	MOV	AX,DS
+	MOV	ES,AX
+	CLD
+	MOV	DX,NEBASE		; reset the card
+	ADD	DX,=NRESET
+	IN	AL,DX
+	OUT	DX,AL
+	MOV	CX,=0x4000
+__RW:	MOV	BL,=NISR
+	CALL	NEIN
+	TEST	AL,=0x80		; reset done
+	JNZ	__RD
+	LOOP	__RW
+__RD:	MOV	SI,&NETAB1
+	CALL	NESET
+	MOV	DX,NEBASE		; station address: every other byte
+	ADD	DX,=NDATA
+	MOV	DI,&MYMAC
+	MOV	CX,=6
+__PR:	IN	AL,DX
+	STOS	BYTE
+	IN	AL,DX
+	LOOP	__PR
+	MOV	BL,=NISR
+	MOV	AL,=0x40
+	CALL	NEOUT
+	MOV	BL,=NCR			; page 1: PAR0-5, MAR0-7, CURR
+	MOV	AL,=0x61
+	CALL	NEOUT
+	MOV	SI,&MYMAC
+	MOV	BL,=1
+__PA:	LODS	BYTE
+	CALL	NEOUT
+	INC	BL
+	CMP	BL,=7
+	JB	__PA
+	MOV	BL,=8
+__MA:	XOR	AL,AL
+	CALL	NEOUT
+	INC	BL
+	CMP	BL,=16
+	JB	__MA
+	MOV	BL,=7			; CURR
+	MOV	AL,=RXSTRT+1
+	CALL	NEOUT
+	MOV	SI,&NETAB2
+	CALL	NESET
+	POP	ES
+;
+	XOR	AL,AL			; boot id: CMOS seconds and minutes,
+	OUT	=0x70,AL		; PIT channel 0 count
+	IN	AL,=0x71
+	MOV	AH,AL
+	MOV	AL,=2
+	OUT	=0x70,AL
+	IN	AL,=0x71
+	MOV	MYBOOT,AX
+	XOR	AL,AL
+	OUT	=0x43,AL
+	IN	AL,=0x40
+	MOV	AH,AL
+	IN	AL,=0x40
+	XOR	AX,=0x5A5A
+	MOV	MYBOOT+2,AX
+;
+	MOV	AX,PCTICK#
+	MOV	HELLOT,AX
+	MOV	PINGT,AX
+	MOV	HELLOP,=0		; first HELLO goes out on the first poll
+	MOV	DX,&POLND
+	CALL	LNKPOL#
+	RET
+;
+;	NESET: write (register, value) pairs at DS:SI until register 0xFF
+;
+NESET:	LODS	BYTE
+	CMP	AL,=0xFF
+	JZ	__X
+	MOV	BL,AL
+	LODS	BYTE
+	CALL	NEOUT
+	JMPS	NESET
+__X:	RET
+;
+;	NEOUT: register BL := AL.  NEIN: AL := register BL.  (DX destroyed)
+;
+NEOUT:	PUSH	AX
+	MOV	DX,NEBASE
+	MOV	AL,BL
+	XOR	AH,AH
+	ADD	DX,AX
+	POP	AX
+	OUT	DX,AL
+	RET
+NEIN:	MOV	DX,NEBASE
+	MOV	AL,BL
+	XOR	AH,AH
+	ADD	DX,AX
+	IN	AL,DX
+	RET
+;
+;	DMASET: start remote DMA. AX = card address, CX = count, BH = command
+;	(0x0A read, 0x12 write). Leaves DX = data port.
+;
+DMASET:	PUSH	AX
+	MOV	BL,=NRBCR0
+	MOV	AL,CL
+	CALL	NEOUT
+	MOV	BL,=NRBCR1
+	MOV	AL,CH
+	CALL	NEOUT
+	POP	AX
+	PUSH	AX
+	MOV	BL,=NRSAR0
+	CALL	NEOUT
+	MOV	BL,=NRSAR1
+	MOV	AL,AH
+	CALL	NEOUT
+	MOV	BL,=NCR
+	MOV	AL,BH
+	CALL	NEOUT
+	POP	AX
+	MOV	DX,NEBASE
+	ADD	DX,=NDATA
+	RET
+;
+;	DMAEND: abort remote DMA and clear its "complete" flag
+;
+DMAEND:	MOV	BL,=NCR
+	MOV	AL,=0x22
+	CALL	NEOUT
+	MOV	BL,=NISR
+	MOV	AL,=0x40
+	JMP	NEOUT
+;
+;	Driver entry
+;
+CKTDR_::
+	OR	CL,CL
+	JZ	RECV
+	DEC	CL
+	JZ	SEND
+	XOR	AL,AL
+	RET
+;
+;	Receive: wait for a message (or a crash report)
+;
+RECV:	PUSH	DI
+__W:	PUSH	DX
+	MOV	BX,&RXSPH
+	CALL	WAIT#
+	POP	DX
+	CMP	CRASHF,=0
+	JZ	__M
+	MOV	CRASHF,=0
+	MOV	AL,=0xFF
+	MOV	DX,PEERAD
+	POP	DI
+	RET
+__M:	CMP	SLOTF,=0
+	JZ	__W			; stale signal: wait again
+	MOV	DI,DX
+	ADD	DI,=4			; skip the linkage
+	MOV	CL,SLOT			; MSGLEN
+	MOV	AL,[DI]			; preset maximum
+	CMP	CL,AL
+	JBE	__C
+	MOV	CL,AL
+__C:	XOR	CH,CH
+	PUSH	SI
+	PUSH	ES
+	MOV	AX,DS
+	MOV	ES,AX
+	MOV	SI,&SLOT
+	CLD
+	REP MOVS BYTE
+	POP	ES
+	POP	SI
+	MOV	SLOTF,=0
+	XOR	AL,AL
+	POP	DI
+	RET
+;
+;	Send: frame the message, wait for its ACK, retry
+;
+SEND:	PUSH	DI
+	MOV	DI,DX
+	ADD	DI,=4			; message
+	MOV	AL,[DI]
+	TEST	AL,AL
+	JNZ	__G
+	POP	DI			; MSGLEN 0: TurboDOS says recovery
+	XOR	AL,AL			; is done; nothing to send
+	RET
+__G:	MOV	TXMSG,DI
+	MOV	CX,=150			; wait up to 3 s for the peer
+__PU:	CMP	PEERUP,=0
+	JNZ	__UP
+	PUSH	CX
+	MOV	BX,=1
+	CALL	DELAY#
+	POP	CX
+	LOOP	__PU
+	JMP	__F0
+__UP:	MOV	BX,&TXMX
+	CALL	WAIT#
+	MOV	TRIES,=0
+__TX:	MOV	ACKED,=0
+	CALL	TXGET
+	PUSH	SI
+	MOV	SI,TXMSG
+	MOV	CL,[SI]
+	XOR	CH,CH
+	MOV	AL,=F_DATA
+	MOV	AH,TXSEQ
+	CALL	TXFRM
+	CALL	SNDCTL
+	POP	SI
+	MOV	TXBUSY,=0
+	MOV	AX,PCTICK#
+	MOV	TXSTRT,AX
+__WA:	CMP	ACKED,=0
+	JNZ	__OK
+	MOV	AX,PCTICK#
+	SUB	AX,TXSTRT
+	CMP	AX,=TMORTX
+	JAE	__RT
+	MOV	BX,=0			; courtesy dispatch: polls run
+	CALL	DELAY#
+	JMPS	__WA
+__RT:	INC	TRIES
+	CMP	TRIES,=MAXTX
+	JB	__TX
+	MOV	BX,&TXMX
+	CALL	SIGNAL#
+__F0:	MOV	AL,=0xFF
+	MOV	DX,PEERAD
+	POP	DI
+	RET
+__OK:	XOR	TXSEQ,=1
+	MOV	BX,&TXMX
+	CALL	SIGNAL#
+	XOR	AL,AL
+	POP	DI
+	RET
+;
+;	TXGET: take the transmitter (TXBUSY), giving way while it is in use
+;
+TXGET:	PUSHF
+	CLI
+	CMP	TXBUSY,=0
+	JZ	__G
+	POPF
+	MOV	BX,=0
+	CALL	DELAY#
+	JMPS	TXGET
+__G:	MOV	TXBUSY,=0xFF
+	POPF
+	RET
+;
+;	Poll routine: receive frames, run timers, send pending control frames
+;
+POLL:	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	SI
+	PUSH	DI
+	PUSH	ES
+	MOV	AX,DS
+	MOV	ES,AX
+	CLD
+	PUSHF				; the card is shared with senders
+	CLI
+	CMP	TXBUSY,=0
+	JNZ	__B
+	MOV	TXBUSY,=0xFF
+	POPF
+	MOV	CX,=8			; at most 8 frames per poll
+__RL:	PUSH	CX
+	CALL	RXFRM
+	POP	CX
+	JZ	__T
+	LOOP	__RL
+__T:	CALL	TIMERS
+	CALL	SNDCTL
+	MOV	TXBUSY,=0
+	JMPS	__X
+__B:	POPF
+__X:	POP	ES
+	POP	DI
+	POP	SI
+	POP	DX
+	POP	CX
+	POP	BX
+	RET
+;
+;	RXFRM: take one frame from the receive ring. ZF=1 if the ring was
+;	empty. (Caller owns the card; ES = DS.)
+;
+RXFRM:	MOV	BL,=NCR			; CURR is on page 1
+	MOV	AL,=0x62
+	CALL	NEOUT
+	MOV	BL,=NISR
+	CALL	NEIN
+	MOV	AH,AL
+	PUSH	AX
+	MOV	BL,=NCR
+	MOV	AL,=0x22
+	CALL	NEOUT
+	POP	AX
+	CMP	AH,NXTPKT
+	JNZ	__G
+	RET				; ZF=1: nothing new
+__G:	MOV	AH,NXTPKT		; ring header at the page start
+	XOR	AL,AL
+	MOV	CX,=4
+	MOV	BH,=0x0A
+	CALL	DMASET
+	MOV	DI,&RXHDR
+	MOV	CX,=4
+__H:	IN	AL,DX
+	STOS	BYTE
+	LOOP	__H
+	CALL	DMAEND
+	MOV	CX,RXHDR+2		; frame length + 4
+	SUB	CX,=4
+	CMP	CX,=16+MAXRX		; read what fits
+	JBE	__L
+	MOV	CX,=16+MAXRX
+__L:	PUSH	CX
+	MOV	AH,NXTPKT
+	MOV	AL,=4
+	MOV	BH,=0x0A
+	CALL	DMASET
+	POP	CX
+	PUSH	CX
+	MOV	DI,&RXPKT
+__R:	IN	AL,DX
+	STOS	BYTE
+	LOOP	__R
+	CALL	DMAEND
+	MOV	AL,RXHDR+1		; release the ring up to the next frame
+	MOV	NXTPKT,AL
+	DEC	AL
+	CMP	AL,=RXSTRT
+	JAE	__BN
+	MOV	AL,=RXSTOP-1
+__BN:	MOV	BL,=NBNRY
+	CALL	NEOUT
+	POP	CX			; bytes read
+	CMP	CX,=18
+	JB	__NZ
+	CMP	WORD RXPKT+12,=0xB588	; EtherType 0x88B5
+	JNZ	__NZ
+	MOV	AX,RXPKT+14		; payload length
+	ADD	AX,=18
+	CMP	AX,CX
+	JA	__NZ
+	MOV	SI,&RXPKT+6		; learn tdfsd's address
+	MOV	DI,&PEERMC
+	MOV	CX,=6
+	REP MOVS BYTE
+	MOV	CX,RXPKT+14
+	ADD	CX,=2
+	CALL	FRAMEIN
+__NZ:	OR	SP,SP			; ZF=0: a frame was taken
+	RET
+;
+;	FRAMEIN: a complete frame is in RBUF (type, seq, payload), CX = its
+;	length (payload + 2). Ethernet has its own CRC, so none is checked here.
+;
+FRAMEIN:
+	MOV	AX,PCTICK#		; any good frame means the peer lives
+	MOV	PINGT,AX
+	MOV	PINGS,=0
+	MOV	AL,RBUF			; type
+	MOV	AH,RBUF+1		; seq
+	CMP	AL,=F_DATA
+	JZ	FDATA
+	CMP	AL,=F_ACK
+	JZ	FACK
+	CMP	AL,=F_HELLO
+	JZ	FHELLO
+	CMP	AL,=F_PING
+	JNZ	__X
+	MOV	PONGP,=0xFF
+__X:	RET
+;
+FACK:	CMP	AH,TXSEQ
+	JNZ	__X
+	MOV	ACKED,=0xFF
+__X:	RET
+;
+FDATA:	CMP	AH,LASTRX
+	JNZ	__NEW
+	MOV	ACKP,AH			; duplicate: ACK again
+	RET
+__NEW:	CMP	SLOTF,=0
+	JNZ	__X			; no room: no ACK, peer retries
+	MOV	DX,CX
+	SUB	DX,=2			; payload length
+	CMP	DX,=11
+	JB	__X
+	CMP	DX,=184
+	JA	__X
+	CMP	RBUF+2,DL		; must equal MSGLEN
+	JNZ	__X
+	PUSH	ES
+	MOV	AX,DS
+	MOV	ES,AX
+	MOV	SI,&RBUF+2
+	MOV	DI,&SLOT
+	MOV	CX,DX
+	REP MOVS BYTE
+	POP	ES
+	MOV	SLOTF,=0xFF
+	MOV	AL,RBUF+1
+	MOV	LASTRX,AL
+	MOV	ACKP,AL
+	MOV	BX,&RXSPH
+	CALL	SIGNAL#
+__X:	RET
+;
+FHELLO:	CMP	CX,=10
+	JB	__X
+	MOV	SI,&RBUF
+	MOV	AX,6[SI]		; peer boot id
+	MOV	DX,8[SI]
+	CMP	PEERKN,=0
+	JZ	__1ST
+	CMP	AX,PEERBT
+	JNZ	__RST
+	CMP	DX,PEERBT+2
+	JZ	__UP
+__RST:	MOV	LASTRX,=0xFF		; peer restarted: report it once
+	MOV	TXSEQ,=0
+	MOV	CRASHF,=0xFF
+	PUSH	AX
+	PUSH	DX
+	MOV	BX,&RXSPH
+	CALL	SIGNAL#
+	POP	DX
+	POP	AX
+	JMPS	__SET
+__1ST:	MOV	LASTRX,=0xFF
+__SET:	MOV	PEERBT,AX
+	MOV	PEERBT+2,DX
+	MOV	PEERKN,=0xFF
+__UP:	MOV	PEERUP,=0xFF
+	CMP	BYTE RBUF+1,=0
+	JNZ	__X
+	MOV	HELLOP,=1		; asked to answer
+__X:	RET
+;
+;	TIMERS: HELLO until answered, PING after silence, peer loss
+;
+TIMERS:	MOV	AX,PCTICK#
+	CMP	PEERUP,=0
+	JNZ	__UP
+	MOV	BX,AX
+	SUB	BX,HELLOT
+	CMP	BX,=THELLO
+	JB	__X
+	MOV	HELLOT,AX
+	MOV	HELLOP,=0
+	RET
+__UP:	MOV	BX,AX
+	SUB	BX,PINGT
+	CMP	BX,=TPING
+	JB	__X
+	MOV	PINGT,AX
+	CMP	PINGS,=3
+	JB	__P
+	MOV	PEERUP,=0		; three PINGs unanswered: peer gone
+	MOV	PINGS,=0
+	MOV	HELLOT,AX
+	MOV	HELLOP,=0
+	MOV	CRASHF,=0xFF
+	MOV	BX,&RXSPH
+	JMP	SIGNAL#
+__P:	INC	PINGS
+	MOV	PINGP,=0xFF
+__X:	RET
+;
+;	SNDCTL: send pending control frames (caller owns TXBUSY)
+;
+SNDCTL:	PUSH	SI
+	CMP	ACKP,=0xFF
+	JZ	__1
+	MOV	AH,ACKP
+	MOV	ACKP,=0xFF
+	MOV	AL,=F_ACK
+	XOR	CX,CX
+	CALL	TXFRM
+__1:	CMP	PONGP,=0
+	JZ	__2
+	MOV	PONGP,=0
+	MOV	AX,=F_PONG
+	XOR	CX,CX
+	CALL	TXFRM
+__2:	CMP	PINGP,=0
+	JZ	__3
+	MOV	PINGP,=0
+	MOV	AX,=F_PING
+	XOR	CX,CX
+	CALL	TXFRM
+__3:	CMP	HELLOP,=0xFF
+	JZ	__4
+	MOV	AH,HELLOP
+	MOV	HELLOP,=0xFF
+	MOV	AL,=F_HELLO
+	MOV	SI,&HELPL
+	MOV	CX,=8
+	CALL	TXFRM
+__4:	POP	SI
+	RET
+;
+;	TXFRM: send one frame. AL=type, AH=seq, DS:SI=payload, CX=length
+;	(caller owns the card)
+;
+TXFRM:	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	SI
+	PUSH	DI
+	PUSH	ES
+	PUSH	AX
+	MOV	AX,DS
+	MOV	ES,AX
+	CLD
+	MOV	DI,&TXBUF
+	PUSH	SI
+	PUSH	CX
+	MOV	SI,&PEERMC
+	MOV	CX,=6
+	REP MOVS BYTE
+	MOV	SI,&MYMAC
+	MOV	CX,=6
+	REP MOVS BYTE
+	POP	CX
+	POP	SI
+	MOV	AX,=0xB588		; EtherType 0x88B5
+	STOS	WORD
+	MOV	AX,CX			; payload length
+	STOS	WORD
+	POP	AX			; type, seq
+	PUSH	AX
+	STOS	WORD
+	REP MOVS BYTE			; payload
+	MOV	CX,DI
+	MOV	AX,&TXBUF
+	SUB	CX,AX
+	CMP	CX,=60
+	JAE	__LN
+	MOV	CX,=60
+__LN:	PUSH	CX
+	MOV	BX,=0x400		; wait for the last transmit to finish
+__TW:	PUSH	BX
+	MOV	BL,=NCR
+	CALL	NEIN
+	POP	BX
+	TEST	AL,=0x04
+	JZ	__TF
+	DEC	BX
+	JNZ	__TW
+__TF:	MOV	AX,=TXPAGE*256
+	MOV	BH,=0x12		; remote write into the transmit pages
+	CALL	DMASET
+	POP	CX
+	PUSH	CX
+	MOV	SI,&TXBUF
+__W:	LODS	BYTE
+	OUT	DX,AL
+	LOOP	__W
+	MOV	CX,=0x400		; wait for remote DMA complete
+__DW:	MOV	BL,=NISR
+	CALL	NEIN
+	TEST	AL,=0x40
+	JNZ	__DD
+	LOOP	__DW
+__DD:	CALL	DMAEND
+	POP	CX
+	MOV	BL,=NTPSR
+	MOV	AL,=TXPAGE
+	CALL	NEOUT
+	MOV	BL,=NTBCR0
+	MOV	AL,CL
+	CALL	NEOUT
+	MOV	BL,=NTBCR1
+	MOV	AL,CH
+	CALL	NEOUT
+	MOV	BL,=NCR			; transmit
+	MOV	AL,=0x26
+	CALL	NEOUT
+	MOV	BL,=NISR		; clear packet-sent / error flags
+	MOV	AL,=0x0A
+	CALL	NEOUT
+	POP	AX
+	POP	ES
+	POP	DI
+	POP	SI
+	POP	DX
+	POP	CX
+	POP	BX
+	RET
+;
+	END

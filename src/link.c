@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 static uint32_t my_boot_id;
@@ -51,6 +52,28 @@ static void send_frame(struct link *lk, uint8_t type, uint8_t seq, const uint8_t
     if (plen > 0) {
         memcpy(raw + n, payload, plen);
         n += plen;
+    }
+    if (lk->fd < 0) { /* Ethernet: header, type, seq, length, payload */
+        uint8_t e[ETH_HDR + ETH_LINKHDR + LK_MAXFRAME + 64];
+        memset(e, 0, sizeof(e));
+        memcpy(e, lk->peer_mac, 6);
+        memcpy(e + 6, lk->my_mac, 6);
+        e[12] = ETH_TDFS >> 8;
+        e[13] = ETH_TDFS & 0xFF;
+        e[14] = (uint8_t)(plen > 0 ? plen : 0);
+        e[15] = 0;
+        e[16] = type;
+        e[17] = seq;
+        if (plen > 0)
+            memcpy(e + 18, payload, plen);
+        int len = ETH_HDR + ETH_LINKHDR + (plen > 0 ? plen : 0);
+        if (len < 60)
+            len = 60;
+        if (sendto(lk->pkt_fd, e, len, 0, (struct sockaddr *)lk->pkt_addr, lk->pkt_alen) < 0)
+            logmsg(1, "link %d: send: %s", lk->id, strerror(errno));
+        lk->tx_frames++;
+        trace_frame(lk, 'T', raw, n);
+        return;
     }
     uint16_t crc = crc16(raw, n);
     raw[n++] = crc >> 8;
@@ -232,6 +255,29 @@ static void frame_in(struct link *lk, uint64_t now)
         logmsg(2, "link %d: unknown frame type 0x%02X ignored", lk->id, type);
         break;
     }
+}
+
+/* One Ethernet link frame: payload length (word), type, seq, payload. */
+void link_input_packet(struct link *lk, const uint8_t *f, int n, uint64_t now)
+{
+    if (n < ETH_LINKHDR) {
+        lk->bad_frames++;
+        return;
+    }
+    int plen = f[0] | f[1] << 8;
+    if (plen > n - ETH_LINKHDR || plen + 2 > LK_MAXFRAME - 2) {
+        lk->bad_frames++;
+        return;
+    }
+    lk->rbuf[0] = f[2];
+    lk->rbuf[1] = f[3];
+    memcpy(lk->rbuf + 2, f + ETH_LINKHDR, plen);
+    uint16_t crc = crc16(lk->rbuf, plen + 2); /* frame_in checks it again */
+    lk->rbuf[plen + 2] = crc >> 8;
+    lk->rbuf[plen + 3] = crc & 0xFF;
+    lk->rlen = plen + 4;
+    lk->overflow = 0;
+    frame_in(lk, now);
 }
 
 void link_input(struct link *lk, const uint8_t *p, size_t n, uint64_t now)

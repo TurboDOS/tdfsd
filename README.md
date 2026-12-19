@@ -17,7 +17,8 @@ plan" document in the project. The wire protocol is in
 
 ## Status
 
-Phases 1 (link up), 2 (core files), 3 (sharing and locks) and 4 (printing, serial lines, speed) are done.
+Phases 1 (link up), 2 (core files), 3 (sharing and locks), 4 (printing,
+serial lines, speed) and the NE2000 transport are done.
 
 * tdfsd serves the file functions NETREQ sends: open, close, make, delete,
   rename, search first/next, set attributes, sequential and random read and
@@ -74,6 +75,18 @@ Phases 1 (link up), 2 (core files), 3 (sharing and locks) and 4 (printing, seria
 * Open files are tracked by a token tdfsd stores in the FCB allocation map.
   After a tdfsd restart an old token reopens the file by name.
 
+### NE2000 (Ethernet) transport
+
+`CKTNE2` is a polled NE2000 (DP8390) circuit driver that sends the link
+frames in raw Ethernet frames (see the link protocol, "Ethernet").
+`OSSLAVEN.SYS` is the slave built with it (`scripts/sysgen.sh TOOLDIR build
+N`), and `build/tdosbootN.img` (`scripts/build-boot.sh build N`) boots it:
+the download still runs over the serial link, then the system talks to tdfsd
+over Ethernet only. In QEMU the card is `ne2k_isa` at 0x300 with
+`-netdev dgram` to tdfsd's `ether = udp:127.0.0.1:PORT`; on a real network
+tdfsd uses `ether = eth0` (raw socket, needs CAP_NET_RAW). A 600 KB COPY
+takes about 1.9 s (about 315 KB/s), against 17.5 s on serial.
+
 ### Printing
 
 A slave prints in two ways, and both end up in the spool directory
@@ -111,9 +124,9 @@ is handed to Linux as soon as it is queued.
 | --- | --- |
 | `src/` | tdfsd (C) |
 | `boot/bootser.asm` | boot loader (NASM) |
-| `turbodos/` | TASM sources of the PC modules, `OSSLAVEQ.GEN` / `.PAR` |
+| `turbodos/` | TASM sources of the PC modules (`CKTSER` serial, `CKTNE2` NE2000), `OSSLAVEQ` / `OSSLAVEN` `.GEN` / `.PAR` |
 | `scripts/` | `build-boot.sh`, `sysgen.sh`, `run-qemu.sh` |
-| `tests/` | `test_link.py` (protocol), `test_fs.py` (file functions), `peer.py` (Python requester), `qemu_smoke.py` (boot and restart), `qemu_gate.py` (phase 2 commands in QEMU), `qemu_gate3.py` (build in the slave, two slaves and a lock), `qemu_gate4.py` (printing, serial line), `randtest.asm` / `locktest.asm` / `lsttest.asm` (test programs, built with `build-cmd.sh`) |
+| `tests/` | `test_link.py` (protocol), `test_fs.py` (file functions), `test_ether.py` (Ethernet transport, UDP and raw on `lo`), `peer.py` (Python requester), `qemu_smoke.py` (boot and restart), `qemu_gate.py` (phase 2 commands in QEMU), `qemu_gate3.py` (build in the slave, two slaves and a lock), `qemu_gate4.py` (printing, serial line), `randtest.asm` / `locktest.asm` / `lsttest.asm` (test programs, built with `build-cmd.sh`) |
 | `docs/link-protocol.md` | link protocol |
 
 ## Building
@@ -160,6 +173,8 @@ python3 tests/qemu_smoke.py build/tdosboot.img /srv/tdos/sys --restart
 python3 tests/qemu_gate.py /path/to/turbodos/cmds      # DIR, COPY ... in QEMU
 python3 tests/qemu_gate3.py /path/to/sysgen/tools      # TASM/TLINK in QEMU, two-slave locks
 python3 tests/qemu_gate4.py /path/to/turbodos/cmds     # printing, serial line (pty)
+python3 tests/qemu_gate.py /path/to/turbodos/cmds --ne2k     # phase 2 gate over NE2000
+python3 tests/qemu_gate3.py /path/to/sysgen/tools --ne2k     # phase 3 gate over NE2000
 ```
 
 `qemu_gate.py` needs the TurboDOS `.CMD` files (DIR, TYPE, COPY, RENAME,

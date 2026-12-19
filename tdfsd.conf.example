@@ -19,3 +19,9 @@ drive B = /srv/tdos/B
 # on stdin, and the file is removed when the command exits 0.
 #spooldir = /srv/tdos/spool
 #printer A = lpr -P office
+
+# Ethernet transport for the NE2000 system (OSSLAVEN.SYS, suffix N):
+#suffix = N
+#ether = udp:127.0.0.1:7011     # QEMU -netdev dgram
+#ether = eth0                   # real NE2000 machines (needs CAP_NET_RAW)
+#mac = 02:00:54:44:46:53        # tdfsd's address on udp ports

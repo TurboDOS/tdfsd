@@ -100,3 +100,35 @@ configured default suffix in the body.
 
 The loader stores the records from segment 0x0050 offset 0 upward and then
 jumps to 0050:0000.
+
+## Ethernet
+
+The NE2000 driver CKTNE2 (system suffix N) carries the same frames in raw
+Ethernet frames instead of a byte stream:
+
+```
+dest (6) | source (6) | 88 B5 | length (2, little endian) | type | seq | payload | padding
+```
+
+* EtherType `0x88B5` (IEEE "local experimental"). The frame is padded to the
+  Ethernet minimum of 60 bytes; `length` is the payload length, so padding is
+  never mistaken for payload.
+* There is no byte stuffing and no CRC-16: Ethernet has its own frame check.
+* Frame types, sequence numbers, ACK, HELLO, PING and their timers are
+  exactly as above. Each Ethernet frame holds one link frame.
+* The TurboDOS side sends HELLO to the broadcast address until a frame from
+  tdfsd arrives, and from then on sends to that frame's source address.
+* tdfsd treats every source address (and, for UDP, every source socket
+  address) as its own link, so several machines share one Ethernet port.
+
+tdfsd reaches the frames in one of two ways:
+
+* `ether = udp:HOST:PORT`: each Ethernet frame is one UDP datagram, which is
+  what QEMU's `-netdev dgram` sends and expects. tdfsd's address is the `mac`
+  setting (default `02:00:54:44:46:53`).
+* `ether = IFNAME`: an AF_PACKET socket on a real interface (needs
+  CAP_NET_RAW), using the interface's own address. This is the path for a
+  real PC with an NE2000-compatible card on the same Ethernet segment.
+
+The slave still boots over the serial link (BOOTSER with suffix N); only the
+operating system it loads uses Ethernet.
