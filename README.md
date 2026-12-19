@@ -160,6 +160,7 @@ is handed to Linux as soon as it is queued.
 | `scripts/` | `build-boot.sh`, `sysgen.sh`, `run-qemu.sh` |
 | `tests/` | `test_link.py` (protocol), `test_fs.py` (file functions), `test_ether.py` (Ethernet transport, UDP and raw on `lo`), `peer.py` (Python requester), `qemu_smoke.py` (boot and restart), `qemu_gate.py` (phase 2 commands in QEMU), `qemu_gate3.py` (build in the slave, two slaves and a lock), `qemu_gate4.py` (printing, serial line), `randtest.asm` / `locktest.asm` / `lsttest.asm` (test programs, built with `build-cmd.sh`) |
 | `docs/link-protocol.md` | link protocol |
+| `AGENTS.md` | notes for coding agents (CLAUDE.md imports it) |
 | `docs/connecting.md` | how to connect a slave: serial, NE2000, virtio-net (configs and QEMU commands) |
 
 ## Building
@@ -222,9 +223,6 @@ copies a 600 KB file both ways and compares every copy with the host file.
 (TASM.CMD, TLINK.CMD and the serialized .O modules). It needs
 `build/OSSLAVEQ.SYS` from `sysgen.sh` to compare against, and boots two
 slaves at once.
-
-```
-```
 
 ## tdfsd options
 

@@ -1,0 +1,112 @@
+# AGENTS.md: working on tdfsd
+
+tdfsd is a Linux file server for TurboDOS 1.43 (8086). A diskless TurboDOS
+slave, usually in QEMU, boots from tdfsd and uses Linux directories as its
+drives. tdfsd acts as a second TurboDOS master (network address 0x0101) and
+speaks the native NETREQ/NETSVC message format, carried over a serial link,
+an NE2000 or virtio-net. Read README.md, docs/link-protocol.md and
+docs/connecting.md before changing behaviour.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `src/tdfsd.c` | main loop, config, sockets (TCP, tty, UDP, AF_PACKET), logging |
+| `src/link.c` | link protocol: framing, CRC, DATA/ACK, HELLO, PING, Ethernet frames |
+| `src/msg.c` | TurboDOS message dispatch, slave download |
+| `src/fs.c` | file functions (C-functions and T-functions), sharing, locks |
+| `src/prt.c` | printing and the spool directory |
+| `src/tdfsd.h` | shared definitions, message offsets |
+| `turbodos/*.A` | TurboDOS driver modules in TASM syntax: `CKTSER` (serial), `CKTNE2` (NE2000), `CKTVIO` (virtio-net), `CONPC`, `NITPC`, `MSTPC` |
+| `turbodos/OSSLAVEx.GEN/.PAR` | TLINK inputs for each system: Q serial, N NE2000, V virtio-net |
+| `boot/bootser.asm` | NASM boot loader: serial, `-DNE2K` (BOOTNE), `-DVIRTIO` (BOOTVE) |
+| `scripts/` | `sysgen.sh` (build OSSLAVEx.SYS), `build-boot.sh` (boot images), `run-qemu.sh` |
+| `tests/` | unit tests (`make test`) and QEMU gates |
+| `build/` | generated systems and images, not in git |
+
+## Build and test
+
+```sh
+make                 # tdfsd (C, gnu11, no dependencies beyond libc)
+make test            # test_link.py, test_fs.py, test_ether.py: no QEMU needed
+```
+
+Run `make test` after any change to `src/`. All three suites must pass.
+
+Building the TurboDOS side needs tools that are not in this repository:
+
+* `scripts/sysgen.sh TOOLDIR build {Q|N|V}` runs TASM.CMD, TLINK.CMD and
+  PACKAGE.CMD under the emu2-cpm86 emulator. Set `EMU=/path/to/emu2`.
+  TOOLDIR needs the TurboDOS .O modules, serialized to match TLINK (origin
+  0x18), and STDSLAVE.PKG. OUTDIR must be an absolute path.
+* `scripts/build-boot.sh build {Q|N|V|E|W}` needs nasm. Q is
+  `tdosboot.img`. N and V are the serial-boot images for those systems. E is
+  BOOTNE and W is BOOTVE.
+
+The QEMU gates need `qemu-system-i386` and the TurboDOS .CMD files:
+
+```sh
+python3 tests/qemu_gate.py CMDDIR [--ne2k|--eboot|--virtio|--vboot]
+python3 tests/qemu_gate3.py TOOLDIR [--ne2k|--eboot|--virtio|--vboot]
+python3 tests/qemu_gate4.py CMDDIR
+python3 tests/qemu_smoke.py build/tdosboot.img SYSDIR --restart
+```
+
+The gates print a line per command and end with "phase N gate passed". A
+failure leaves its logs in a temporary directory, which the gate names.
+After you change a driver in `turbodos/`, rebuild that system with
+sysgen.sh, then run gates 2 and 3 on every transport that uses it.
+
+## Rules and gotchas
+
+* **Keep the three drivers in step.** `CKTSER`, `CKTNE2` and `CKTVIO` share
+  the same frame logic: FRAMEIN, FDATA, FACK, FHELLO, TIMERS, SNDCTL, PIGGY
+  and SEND. A protocol change goes into all three, and into `src/link.c`.
+* **Boot loaders stay at protocol version 1.** They send plain ACKs and
+  never set seq bits 5-7. tdfsd learns the peer's version from each HELLO.
+* **Keep the boot images stable.** `bootser.bin` (Q) and `bootserE.bin` must
+  stay byte-identical when you add a variant: put new code under
+  `%ifdef`. The patch words sit at fixed offsets at the end of the 2 KB
+  image: 2038 NEBASE, 2040 COMBASE, 2042 SUFFIX.
+* **TASM syntax:**
+  * Immediates take `=`, as in `MOV AL,=0x80`. Addresses take `&`, as in
+    `MOV SI,&RBUF`.
+  * A segment override is a prefix: `ES MOV WORD 8[DI],=x`.
+  * Local labels are `__X`, scoped between global labels.
+  * Public names that end in `_` become instance names (CKTIN_ becomes
+    CKTINA).
+* **TASM traps:**
+  * An apostrophe in a comment is an error.
+  * Conditional jumps reach only ±127 bytes. When code grows, use
+    `JNZ __N` / `JMP far` / `__N:`.
+  * TASM reports only an error count. Find the bad line by bisecting.
+* **Shift counts on the 8086.** `SHL r,CL` clobbers CL, and CL is often
+  holding a length. Use repeated `SHL AX,=1` when CL is live.
+* **Memory map.** CKTVIO uses physical 0x90000-0x9C7FF, and OSSLAVEV.PAR
+  leaves it out of MEMTBL. The virtio boot loader uses 0x80000-0x88FFF.
+  The OS loads at 0050:0000, and the loader runs at 9000:0000.
+* **QEMU details:**
+  * virtio-net needs `-machine pc` and `disable-modern=on`.
+  * The serial chardev needs `nodelay=on`.
+  * QEMU before 9.2 spells `reconnect-ms=1000` as `reconnect=1`.
+  * The 16550 FIFO trigger must stay at 14 bytes (FCR 0xC7), or serial
+    becomes about 4 times slower.
+* **TurboDOS details tdfsd depends on:**
+  * f5 set on a C16 close means a partial close.
+  * DIR reads T19 free = 0xFFFF as "DISK READ ONLY".
+  * T30 with BL = 0xFF only validates the request.
+  * PRINT Q=x depends on that validate-only call.
+* **Speed.** Without KVM the guest's own work dominates, at about 110-150 us
+  per 128-byte record. Measure before you optimise. `tdfsd -t FILE` writes a
+  frame trace with microsecond timestamps.
+
+## Conventions
+
+* C: 4-space indent, `gnu11`, no warnings with the Makefile flags, and
+  `logmsg(level, ...)` for logging.
+* Commit messages: a subject line, then a short body on what changed and
+  why.
+* Don't commit `build/`, the TurboDOS distribution files or the tools. They
+  are not ours to publish.
+* Update README.md, docs/link-protocol.md and docs/connecting.md when
+  behaviour, the protocol or the commands change.
