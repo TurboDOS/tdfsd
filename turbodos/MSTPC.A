@@ -1,0 +1,20 @@
+;
+;	MSTPC.A - memory specification table for a 640 KB PC slave.
+;
+;	The boot loader puts the operating system at paragraph 0x0050
+;	(just above the BIOS data area), so the one region starts there and
+;	runs to the top of conventional memory at 0xA000.
+;
+	MODULE	"MSTPC"
+;
+	LOC	Data#
+;
+MEMTBL::BYTE	1			; one region
+	WORD	0x0050			; base (paragraph)
+	WORD	0xA000-0x0050		; length (paragraphs)
+;
+;	Sign-on text shown after the TurboDOS banner ('$' ends it).
+;
+USRSOM::BYTE	0x0D,0x0A,"QEMU PC slave, drives A-O served by tdfsd$"
+;
+	END

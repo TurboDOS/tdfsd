@@ -1,0 +1,81 @@
+;
+;	NITPC.A - hardware initialisation and clock tick for a TurboDOS
+;	slave on a PC (QEMU -machine isapc).
+;
+;	HDWNIT is called by SYSNIT at cold start with interrupts disabled.
+;	It programs PIT channel 0 for a 50 Hz tick, points IRQ0 (vector 8)
+;	at RTCISR, masks every other IRQ on both 8259s (all PC drivers here
+;	are polled), and initialises the console and the circuit driver.
+;
+;	RTCISR calls DLYTIC# every tick, RTCSEC# every 50 ticks (it is an
+;	undefined external, and so harmless, in a slave without RTCMGR),
+;	counts PCTICK for the drivers' own timeouts, and leaves through
+;	ISRXIT# for time slicing.
+;
+	MODULE	"NITPC"
+;
+PITCTL	==	0x43			; 8254 control port
+PITCH0	==	0x40			; 8254 channel 0
+PITDIV	==	23864			; 1193182 Hz / 23864 = 50 Hz
+PIC1	==	0x20			; master 8259 command
+PIC1M	==	0x21			; master 8259 mask
+PIC2M	==	0xA1			; slave 8259 mask
+TICKHZ	==	50
+;
+	LOC	Data#
+;
+PCTICK::WORD	0			; free-running 50 Hz tick counter
+TICSEC:	BYTE	TICKHZ			; ticks left in this second
+;
+	LOC	Code#
+;
+HDWNIT::
+	MOV	AL,=0x34		; channel 0, lo/hi byte, mode 2
+	OUT	=PITCTL,AL
+	MOV	AX,=PITDIV
+	OUT	=PITCH0,AL
+	MOV	AL,AH
+	OUT	=PITCH0,AL
+;
+	PUSH	DS
+	XOR	AX,AX
+	MOV	DS,AX			; DS = 0: interrupt vectors
+	MOV	BX,=0x20		; vector 8 (IRQ0)
+	MOV	AX,&RTCISR
+	MOV	[BX],AX			; offset
+	MOV	AX,CS
+	MOV	2[BX],AX		; segment
+	POP	DS
+;
+	MOV	AL,=0xFE		; master: only IRQ0
+	OUT	=PIC1M,AL
+	MOV	AL,=0xFF		; slave: none
+	OUT	=PIC2M,AL
+;
+	CALL	CONNIT#			; console UART
+	CALL	CKTINA#			; circuit driver A
+	RET
+;
+RTCISR:
+	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	DS
+	CALL	GETSDS#			; DS = system data
+	INC	PCTICK
+	CALL	DLYTIC#			; one dispatcher tick
+	DEC	TICSEC
+	JNZ	__X
+	MOV	TICSEC,=TICKHZ
+	CALL	RTCSEC#			; one second (if RTCMGR is linked)
+__X:	MOV	AL,=0x20		; non-specific EOI
+	OUT	=PIC1,AL
+	POP	DS
+	POP	DX
+	POP	CX
+	POP	BX
+	POP	AX
+	JMP	ISRXIT#			; time slice
+;
+	END

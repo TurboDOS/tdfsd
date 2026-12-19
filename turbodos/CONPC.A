@@ -1,0 +1,167 @@
+;
+;	CONPC.A - TurboDOS console driver for a PC 16550 UART (COM1),
+;	polled, 115200 baud 8N1.
+;
+;	CONDR_ CH=console number (ignored), DL=function:
+;	  0 status: AL=-1 and CL=char if a character is waiting (not consumed)
+;	  1 input:  AL=char, waiting if necessary
+;	  2 output: char in CL
+;	  8/9 enter/leave error-message mode: CR LF
+;	  10 conditional output: AL=-1 if CL was sent, AL=0 if the UART was busy
+;
+	MODULE	"CONPC"
+;
+CONIO	==	0x3F8			; COM1 base
+RBR	==	0			; receive buffer
+THR	==	0			; transmit holding
+DLL	==	0			; divisor low (DLAB=1)
+DLM	==	1			; divisor high (DLAB=1)
+IER	==	1			; interrupt enable
+FCR	==	2			; FIFO control
+LCR	==	3			; line control
+MCR	==	4			; modem control
+LSR	==	5			; line status
+;
+	LOC	Data#
+;
+CONBAS::WORD	CONIO			; patch point: UART base
+LOOKF:	BYTE	0			; 0xFF = LOOKC holds a character
+LOOKC:	BYTE	0
+RXSPH:	WORD	0			; input-available semaphore
+	WORD	RXSPH+2
+	WORD	RXSPH+2
+RXPOL:	WORD	0,0,&RXPLR		; poll node (1.43 format)
+;
+	LOC	Code#
+;
+CONNIT::
+	MOV	DX,CONBAS
+	ADD	DX,=LCR
+	MOV	AL,=0x80		; DLAB
+	OUT	DX,AL
+	MOV	DX,CONBAS
+	MOV	AL,=1			; divisor 1 = 115200 baud
+	OUT	DX,AL
+	INC	DX
+	XOR	AL,AL
+	OUT	DX,AL			; DLM
+	MOV	DX,CONBAS
+	ADD	DX,=LCR
+	MOV	AL,=0x03		; 8N1, DLAB off
+	OUT	DX,AL
+	MOV	DX,CONBAS
+	INC	DX
+	XOR	AL,AL
+	OUT	DX,AL			; IER: polled
+	INC	DX
+	MOV	AL,=0x07		; FIFOs on and cleared
+	OUT	DX,AL
+	ADD	DX,=2
+	MOV	AL,=0x03		; DTR, RTS
+	OUT	DX,AL
+	MOV	LOOKF,=0
+	RET
+;
+CONDR_::
+	TEST	DL,DL
+	JZ	CSTAT
+	CMP	DL,=2
+	JZ	COUT
+	CMP	DL,=1
+	JZ	CIN
+	CMP	DL,=10
+	JNZ	__1
+	JMP	CCOUT
+__1:	CMP	DL,=8
+	JZ	__2
+	CMP	DL,=9
+	JNZ	__3
+__2:	JMP	CCRLF
+__3:	XOR	AL,AL
+	RET
+;
+; status: AL=-1, CL=char if one is waiting
+;
+CSTAT:	CALL	PEEK
+	MOV	CL,LOOKC
+	RET
+;
+; PEEK: AL=-1 if a character is in LOOKC (reading the UART if needed)
+;
+PEEK:	MOV	AL,LOOKF
+	TEST	AL,AL
+	JNZ	__X
+	MOV	DX,CONBAS
+	ADD	DX,=LSR
+	IN	AL,DX
+	TEST	AL,=0x01
+	JZ	__N
+	MOV	DX,CONBAS
+	IN	AL,DX
+	MOV	LOOKC,AL
+	MOV	AL,=0xFF
+	MOV	LOOKF,AL
+__X:	RET
+__N:	XOR	AL,AL
+	RET
+;
+; input: wait for a character
+;
+CIN:	CALL	PEEK
+	TEST	AL,AL
+	JNZ	__GOT
+	MOV	DX,&RXPOL		; let the dispatcher poll for us
+	CALL	LNKPOL#
+	MOV	BX,&RXSPH
+	CALL	WAIT#
+__GOT:	MOV	LOOKF,=0
+	MOV	AL,LOOKC
+	RET
+;
+RXPLR:	CALL	PEEK
+	TEST	AL,AL
+	JZ	__X
+	MOV	BX,&RXPOL
+	CALL	UNLINK#
+	MOV	BX,&RXSPH
+	CALL	SIGNAL#
+__X:	RET
+;
+; output: wait for the transmitter, then send CL
+;
+COUT:	MOV	DX,CONBAS
+	ADD	DX,=LSR
+	IN	AL,DX
+	TEST	AL,=0x20
+	JNZ	__GO
+	PUSH	CX
+	MOV	BX,=0			; give way while the FIFO drains
+	CALL	DELAY#
+	POP	CX
+	JMPS	COUT
+__GO:	MOV	DX,CONBAS
+	MOV	AL,CL
+	OUT	DX,AL
+	RET
+;
+; conditional output: only if the transmitter is free now
+;
+CCOUT:	MOV	DX,CONBAS
+	ADD	DX,=LSR
+	IN	AL,DX
+	TEST	AL,=0x20
+	JZ	__NO
+	MOV	DX,CONBAS
+	MOV	AL,CL
+	OUT	DX,AL
+	MOV	AL,=0xFF
+	RET
+__NO:	XOR	AL,AL
+	RET
+;
+CCRLF:	MOV	CL,=0x0D
+	CALL	COUT
+	MOV	CL,=0x0A
+	JMP	COUT
+;
+	END
