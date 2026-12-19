@@ -272,6 +272,7 @@ static void frame_in(struct link *lk, uint64_t now)
             lk->peer_boot = boot;
         }
         lk->peer_version = pl[0];
+        lk->peer_flags = pl[1];
         lk->hello_ok = 1;
         if (seq == 0)
             send_hello(lk, 1);
@@ -362,7 +363,7 @@ void link_timer(struct link *lk, uint64_t now)
             logmsg(2, "link %d: resend %d", lk->id, lk->sends);
         }
     }
-    if (lk->peer_known && now >= lk->ping_at) {
+    if (lk->peer_known && !(lk->peer_flags & LK_HF_POLLED) && now >= lk->ping_at) {
         if (lk->pings >= LK_MAXPINGS) {
             logmsg(0, "link %d: peer silent for %d s, treating it as gone", lk->id,
                    (int)((now - lk->last_rx) / 1000));
@@ -387,7 +388,7 @@ uint64_t link_next_deadline(struct link *lk)
         d = lk->hello_at;
     if (lk->awaiting_ack && lk->retry_at < d)
         d = lk->retry_at;
-    if (lk->peer_known && lk->ping_at < d)
+    if (lk->peer_known && !(lk->peer_flags & LK_HF_POLLED) && lk->ping_at < d)
         d = lk->ping_at;
     return d;
 }
