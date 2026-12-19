@@ -159,6 +159,10 @@ dest (6) | source (6) | 88 B5 | length (2, little endian) | type | seq | payload
   exactly as above. Each Ethernet frame holds one link frame.
 * The TurboDOS side sends HELLO to the broadcast address until a frame from
   tdfsd arrives, and from then on sends to that frame's source address.
+  tdfsd never broadcasts: it answers each peer at the peer's own address.
+  So the boot loader and the drivers take only frames addressed to their
+  own MAC address, and ignore broadcasts. Otherwise one slave's broadcast
+  HELLO would make another slave on the same segment take it for tdfsd.
 * tdfsd treats every source address (and, for UDP, every source socket
   address) as its own link, so several machines share one Ethernet port.
 

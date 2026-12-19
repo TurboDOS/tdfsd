@@ -144,7 +144,9 @@ MAC address. The machine needs an NE2000-compatible card at I/O 0x300 in
 8-bit mode, and it must be on the same Ethernet segment, because the frames
 are not IP and are not routed. Boot it from a floppy that holds
 `tdosbootE.img`. If the card is at another address, change the NEBASE patch
-word at offset 2038 of `bootserE.bin` and NEBASE in CKTNE2. This has been
+word at offset 2038 of `bootserE.bin` and NEBASE in CKTNE2.
+Several slaves can share the segment. Run only one tdfsd on it: a slave
+broadcasts its first HELLO and uses whichever server answers last. This has been
 tested on QEMU's `lo` and `ne2k_isa` only, not yet on real hardware.
 
 ## 3. virtio-net (QEMU only)
