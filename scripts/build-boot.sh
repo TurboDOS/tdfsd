@@ -5,6 +5,8 @@
 # gives tdosbootX.img, which loads OSSLAVEX.SYS (N: the NE2000 system).
 # SUFFIX E builds BOOTNE instead: tdosbootE.img downloads OSSLAVEN.SYS
 # over the NE2000, so the machine needs no serial link at all.
+# SUFFIX W builds BOOTVE: tdosbootW.img downloads OSSLAVEV.SYS over
+# virtio-net (QEMU -machine pc).
 set -e
 cd "$(dirname "$0")/.."
 out=${1:-build}
@@ -13,6 +15,8 @@ sfx=${2:-Q}
 if [ "$sfx" = Q ]; then name=tdosboot; else name=tdosboot$sfx; fi
 if [ "$sfx" = E ]; then
     nasm -f bin -DNE2K -DSUFX="'N'" -o "$out/bootserE.bin" boot/bootser.asm
+elif [ "$sfx" = W ]; then
+    nasm -f bin -DVIRTIO -DSUFX="'V'" -o "$out/bootserW.bin" boot/bootser.asm
 else
     nasm -f bin -DSUFX="'$sfx'" -o "$out/bootser$([ "$sfx" = Q ] || echo $sfx).bin" boot/bootser.asm
 fi

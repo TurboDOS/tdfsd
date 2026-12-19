@@ -24,8 +24,9 @@ def free_port():
     return p
 
 
-EBOOT = "--eboot" in sys.argv
-VIRTIO = "--virtio" in sys.argv
+VBOOT = "--vboot" in sys.argv  # virtio-net for the boot as well (BOOTVE)
+EBOOT = "--eboot" in sys.argv or VBOOT
+VIRTIO = "--virtio" in sys.argv or VBOOT
 
 
 def slave_qemu_args(cport, lport, eport=None, index=0, snapshot=True):
@@ -35,10 +36,10 @@ def slave_qemu_args(cport, lport, eport=None, index=0, snapshot=True):
     "ether = udp:127.0.0.1:EPORT" (QEMU -netdev dgram). INDEX makes the
     MAC address unique when several slaves run.  With --eboot on the
     command line the slave also boots over the NE2000 (BOOTNE) and has no
-    serial link at all."""
+    serial link at all; --vboot does the same over virtio-net (BOOTVE)."""
     eboot = EBOOT and eport
     virtio = VIRTIO and eport
-    img = os.path.join(ROOT, "build", "tdosbootV.img" if virtio else "tdosbootE.img" if eboot else
+    img = os.path.join(ROOT, "build", "tdosbootW.img" if virtio and eboot else "tdosbootV.img" if virtio else "tdosbootE.img" if eboot else
                        "tdosbootN.img" if eport else "tdosboot.img")
     args = ["qemu-system-i386", "-machine", "pc" if virtio else "isapc", "-cpu", "486", "-m", "4", "-display", "none",
             "-drive", "file=%s,format=raw,if=floppy%s" % (img, ",snapshot=on" if snapshot else ""),

@@ -100,9 +100,19 @@ the device with the PCI BIOS (INT 1Ah), so it needs no 32-bit
 instructions, and keeps its rings and buffers at physical 0x90000-0x9C7FF,
 which `OSSLAVEV.PAR` leaves out of the memory table (TPA top 0x9000).
 `OSSLAVEV.SYS` (`sysgen.sh TOOLDIR build V`) boots over serial with
-`tdosbootV.img` (`build-boot.sh build V`). A 600 KB COPY takes about 2.1 s:
-in QEMU both cards are now limited by the stop-and-wait round trip, not by
-the device. It is QEMU-only; the NE2000 is the path for real machines.
+`tdosbootV.img` (`build-boot.sh build V`), or over virtio-net itself with
+`tdosbootW.img` (`build-boot.sh build W`, BOOTVE: the loader built with
+`-DVIRTIO`, rings at physical 0x80000-0x88FFF, device reset before the
+jump). It is QEMU-only; the NE2000 is the path for real machines.
+
+### Link speed
+
+Since link protocol version 2 a DATA frame carries the ACK of the frame it
+answers, so a request and its reply are two frames instead of four (see the
+link protocol, "ACK carried in DATA"). In QEMU without KVM a 600 KB COPY
+now takes about 1.7-1.9 s on either card and about 17 s on serial. What is
+left is mostly the guest itself: about 110-150 us of emulated TurboDOS work
+per 128-byte record, against about 25 us in tdfsd.
 
 ### Printing
 
@@ -192,7 +202,7 @@ python3 tests/qemu_gate3.py /path/to/sysgen/tools      # TASM/TLINK in QEMU, two
 python3 tests/qemu_gate4.py /path/to/turbodos/cmds     # printing, serial line (pty)
 python3 tests/qemu_gate.py /path/to/turbodos/cmds --ne2k     # phase 2 gate over NE2000
 python3 tests/qemu_gate3.py /path/to/sysgen/tools --ne2k     # phase 3 gate over NE2000
-# --eboot: NE2000 with Ethernet boot (no serial link); --virtio: virtio-net
+# --eboot: NE2000 with Ethernet boot (no serial link); --virtio: virtio-net; --vboot: virtio-net with virtio boot
 ```
 
 `qemu_gate.py` needs the TurboDOS `.CMD` files (DIR, TYPE, COPY, RENAME,

@@ -6,7 +6,8 @@
 # go as UDP datagrams to tdfsd's "ether = udp:127.0.0.1:ETHER_PORT"; boot
 # build/tdosbootN.img (OSSLAVEN.SYS) to use it, or tdosbootE.img to boot
 # over it too. VIRTIO=1 gives a legacy virtio-net instead (-machine pc,
-# boot tdosbootV.img for OSSLAVEV.SYS).
+# boot tdosbootV.img for OSSLAVEV.SYS, or tdosbootW.img to boot over
+# virtio-net too).
 img=${1:-build/tdosboot.img}
 port=${2:-7010}
 eport=$3

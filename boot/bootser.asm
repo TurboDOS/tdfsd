@@ -18,6 +18,12 @@
 ;   SUFFIX  download suffix character (default 'Q')
 ;   COMBASE I/O base of the link UART (default 0x2F8 = COM2)
 ;   NEBASE  I/O base of the NE2000 (NE2K build, default 0x300)
+;
+; With -DVIRTIO it downloads over a legacy virtio-net PCI device (QEMU
+; -machine pc, virtio-net-pci,disable-modern=on) found with the PCI BIOS, in
+; the same Ethernet frames. Its rings and buffers sit at physical 0x80000 to
+; 0x88FFF, and the device is reset before the jump to the system. That is
+; BOOTVE (tdosbootW.img), which loads OSSLAVEV.SYS.
 
         bits 16
         cpu 8086
@@ -35,7 +41,20 @@ RUNSEG  equ 0x9000              ; where we run
 LOADSEG equ 0x0050              ; where the OS is loaded
 RXB     equ 0x1000              ; receive buffer (in RUNSEG, after the code)
 TXB     equ 0x0F00              ; transmit buffer (in RUNSEG, after the code)
-EFB     equ 0x1200              ; Ethernet frame buffer (NE2K)
+EFB     equ 0x1200              ; Ethernet frame buffer (NE2K, VIRTIO)
+
+%ifdef NE2K
+%define ETHER
+%endif
+%ifdef VIRTIO
+%define ETHER
+VRXQSEG equ 0x8000              ; receive queue: desc, avail +0x1000, used +0x2000
+VTXQSEG equ 0x8300              ; transmit queue
+VRXBSEG equ 0x8600              ; VRXN receive buffers of 2 KB (physical 0x86000)
+VTXBSEG equ 0x8800              ; one transmit buffer (physical 0x88000)
+VRXN    equ 4
+VHDR    equ 10                  ; virtio-net header in front of each frame
+%endif
 STACK   equ 0xFFFE
 
 start:
@@ -67,6 +86,8 @@ moved:
         call uart_init
 %ifdef NE2K
         call ne_init
+%elifdef VIRTIO
+        call vio_init
 %else
         mov dx, [COMBASE]
         call uart_init
@@ -172,6 +193,12 @@ wait_reply:
         xor ah, ah
         cmp word [loadseg], LOADSEG
         je fail
+%ifdef VIRTIO
+        push ax
+        mov al, 0               ; reset: the device stops using our rings
+        call vstatw
+        pop ax
+%endif
         jmp LOADSEG:0
 
 fail:
@@ -229,7 +256,7 @@ uart_put:                       ; AL to UART at DX (base)
         out dx, al
         ret
 
-%ifndef NE2K
+%ifndef ETHER
 link_put:                       ; AL to the link UART
         push dx
         mov dx, [COMBASE]
@@ -266,7 +293,7 @@ crc16:                          ; SI = data, CX = length -> BX = CRC
         loop .b
         ret
 
-%ifndef NE2K
+%ifndef ETHER
 send_frame:                     ; TXB, CX = length without CRC
         push cx
         mov si, TXB
@@ -550,6 +577,280 @@ recv_frame:                     ; -> RXB, CX = length (type, seq, payload); CF=1
         clc
         ret
 
+%elifdef VIRTIO
+; ---- legacy virtio-net, polled -----------------------------------------------
+
+vstatw:                         ; device status := AL
+        mov dx, [vbase]
+        add dx, 0x12
+        out dx, al
+        ret
+
+vnote:                          ; notify queue AX
+        mov dx, [vbase]
+        add dx, 0x10
+        out dx, ax
+        ret
+
+qsetup:                         ; queue BX at paragraph AX (3 pages, cleared)
+        mov es, ax
+        push ax
+        xor di, di
+        mov cx, 0x1800
+        xor ax, ax
+        rep stosw
+        push ds
+        pop es
+        mov dx, [vbase]
+        add dx, 0x0E            ; queue select
+        mov ax, bx
+        out dx, ax
+        mov dx, [vbase]
+        add dx, 0x0C            ; queue size
+        in ax, dx
+        dec ax
+        mov [qmask], ax
+        pop ax
+        mov al, ah              ; page number
+        xor ah, ah
+        mov dx, [vbase]
+        add dx, 0x08
+        out dx, ax
+        ret
+
+vrxpost:                        ; post receive descriptor BX
+        push es
+        mov ax, VRXQSEG
+        mov es, ax
+        mov di, [rxavl]
+        and di, [qmask]
+        shl di, 1
+        mov [es:di + 0x1004], bx
+        inc word [rxavl]
+        mov ax, [rxavl]
+        mov [es:0x1002], ax
+        pop es
+        ret
+
+vio_init:
+        mov ax, 0xB102          ; PCI BIOS: find 1AF4:1000
+        mov cx, 0x1000
+        mov dx, 0x1AF4
+        xor si, si
+        int 0x1A
+        jc .no
+        push bx
+        mov ax, 0xB109          ; BAR 0
+        mov di, 0x10
+        int 0x1A
+        and cx, 0xFFFC
+        mov [vbase], cx
+        pop bx
+        push bx
+        mov ax, 0xB109          ; command: I/O space, bus master
+        mov di, 4
+        int 0x1A
+        or cx, 5
+        pop bx
+        mov ax, 0xB10C
+        mov di, 4
+        int 0x1A
+        push ds
+        pop es
+        mov al, 0
+        call vstatw
+        mov al, 1
+        call vstatw
+        mov al, 3
+        call vstatw
+        mov dx, [vbase]         ; features: only the MAC
+        in ax, dx
+        and ax, 0x0020
+        add dx, 4
+        out dx, ax
+        mov ax, VRXQSEG
+        xor bx, bx
+        call qsetup
+        mov ax, VTXQSEG
+        mov bx, 1
+        call qsetup
+        mov dx, [vbase]         ; our MAC address
+        add dx, 0x14
+        mov di, mymac
+        mov cx, 6
+.m:     in al, dx
+        stosb
+        inc dx
+        loop .m
+        xor bx, bx              ; receive buffers
+.rb:    mov ax, VRXQSEG
+        mov es, ax
+        mov di, bx
+        mov cl, 4
+        shl di, cl
+        mov ax, bx              ; physical 0x86000 + BX * 0x800
+        mov cl, 11
+        shl ax, cl
+        add ax, 0x6000
+        mov [es:di], ax
+        mov word [es:di + 2], 8
+        xor ax, ax
+        mov [es:di + 4], ax
+        mov [es:di + 6], ax
+        mov word [es:di + 8], 0x800
+        mov [es:di + 10], ax
+        mov word [es:di + 12], 2 ; device writes it
+        mov [es:di + 14], ax
+        push ds
+        pop es
+        call vrxpost
+        inc bx
+        cmp bx, VRXN
+        jb .rb
+        mov al, 7               ; driver ready
+        call vstatw
+        xor ax, ax
+        call vnote
+.no:    push ds
+        pop es
+        ret
+
+send_frame:                     ; TXB (type, seq, payload), CX = its length
+        mov ax, VTXBSEG
+        mov es, ax
+        xor di, di
+        xor ax, ax              ; virtio-net header
+        stosw
+        stosw
+        stosw
+        stosw
+        stosw
+        mov si, peermac
+        movsw
+        movsw
+        movsw
+        mov si, mymac
+        movsw
+        movsw
+        movsw
+        mov ax, 0xB588          ; EtherType 0x88B5
+        stosw
+        mov ax, cx
+        sub ax, 2
+        stosw
+        mov si, TXB
+        rep movsb
+        mov cx, di
+        cmp cx, VHDR + 60
+        jae .l
+        mov cx, VHDR + 60
+.l:     mov ax, VTXQSEG
+        mov es, ax
+        mov word [es:0], 0x8000 ; descriptor 0: physical 0x88000
+        mov word [es:2], 8
+        xor ax, ax
+        mov [es:4], ax
+        mov [es:6], ax
+        mov [es:8], cx
+        mov [es:10], ax
+        mov [es:12], ax
+        mov di, [txavl]
+        and di, [qmask]
+        shl di, 1
+        mov [es:di + 0x1004], ax
+        inc word [txavl]
+        mov ax, [txavl]
+        mov [es:0x1002], ax
+        mov ax, 1
+        call vnote
+        call ticks
+        mov bx, ax
+.w:     mov ax, [es:0x2002]     ; wait until the device has sent it
+        cmp ax, [txavl]
+        je .d
+        call ticks
+        sub ax, bx
+        cmp ax, 9
+        jb .w
+.d:     push ds
+        pop es
+        ret
+
+recv_frame:                     ; -> RXB, CX = length (type, seq, payload); CF=1 timeout
+.get:   call ticks
+        sub ax, [deadline]
+        cmp ax, 18              ; about one second
+        jb .poll
+        call ticks
+        mov [deadline], ax
+        stc
+        ret
+.poll:  mov ax, VRXQSEG
+        mov es, ax
+        mov ax, [es:0x2002]     ; used idx
+        push ds
+        pop es
+        cmp ax, [rxseen]
+        je .get
+        mov ax, VRXQSEG
+        mov es, ax
+        mov di, [rxseen]
+        and di, [qmask]
+        mov cl, 3
+        shl di, cl
+        mov bx, [es:di + 0x2004] ; buffer number
+        mov dx, [es:di + 0x2008] ; bytes written
+        inc word [rxseen]
+        push ds
+        pop es
+        sub dx, VHDR
+        jb .rp
+        cmp dx, 18 + 200
+        jbe .n
+        mov dx, 18 + 200
+.n:     mov ax, bx              ; buffer paragraph VRXBSEG + BX * 0x80
+        mov cl, 7
+        shl ax, cl
+        add ax, VRXBSEG
+        mov cx, dx
+        mov si, VHDR
+        mov di, EFB
+        push ds
+        mov ds, ax
+        rep movsb
+        pop ds
+.rp:    push dx
+        call vrxpost
+        xor ax, ax
+        call vnote
+        pop cx
+        cmp cx, 18
+        jb .get
+        cmp cx, 0xFFFF - VHDR
+        ja .get
+        cmp word [EFB + 12], 0xB588
+        jne .get
+        mov ax, [EFB + 14]
+        add ax, 18
+        cmp ax, cx
+        ja .get
+        cmp word [EFB + 14], 200 - 2
+        ja .get
+        mov si, EFB + 6         ; learn tdfsd's address
+        mov di, peermac
+        movsw
+        movsw
+        movsw
+        mov cx, [EFB + 14]
+        add cx, 2               ; type, seq, payload
+        mov si, EFB + 16
+        mov di, RXB
+        push cx
+        rep movsb
+        pop cx
+        clc
+        ret
+
 %else
 recv_frame:                     ; -> RXB, CX = length without CRC; CF=1 timeout
         xor cx, cx              ; CX = bytes stored, -1 = not in a frame
@@ -628,17 +929,28 @@ req_template:
 
 %ifdef NE2K
 msg_hello: db 13, 10, "TurboDOS Ethernet boot", 0
+%elifdef VIRTIO
+msg_hello: db 13, 10, "TurboDOS virtio boot", 0
 %else
 msg_hello: db 13, 10, "TurboDOS serial boot", 0
 %endif
 msg_go:    db 13, 10, 0
 msg_fail:  db " no system", 13, 10, 0
 
-%ifdef NE2K
+%ifdef ETHER
 mymac:    times 6 db 0
 peermac:  times 6 db 0xFF
+%endif
+%ifdef NE2K
 nxtpkt:   db NE_RXST + 1
 rxhdr:    times 4 db 0
+%endif
+%ifdef VIRTIO
+vbase:    dw 0
+qmask:    dw 0
+rxseen:   dw 0
+rxavl:    dw 0
+txavl:    dw 0
 %endif
 txseq:    db 0
 lastrx:   db 0xFF

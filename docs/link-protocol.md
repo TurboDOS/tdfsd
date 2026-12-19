@@ -164,4 +164,6 @@ tdfsd reaches the frames in one of two ways:
 The NE2000 slave can boot over the serial link (BOOTSER with suffix N) or
 over Ethernet (BOOTNE, the same loader built with `-DNE2K`), which sends the
 download exchange in Ethernet frames. CKTVIO (virtio-net, suffix V) uses
-the same frames, each preceded in memory by the 10-byte virtio-net header.
+the same frames, each preceded in memory by the 10-byte virtio-net header;
+its slave boots over serial or over virtio-net (BOOTVE, the loader built
+with `-DVIRTIO`).
