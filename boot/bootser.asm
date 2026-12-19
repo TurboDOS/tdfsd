@@ -9,9 +9,15 @@
 ;
 ; Build: nasm -f bin -o bootser.bin bootser.asm  (-DSUFX="'N'" for OSSLAVEN.SYS)
 ;
+; With -DNE2K the same loader downloads over an NE2000 card at NEBASE
+; (default 0x300) instead of COM2: link frames go in raw Ethernet frames
+; (EtherType 0x88B5, see docs/link-protocol.md "Ethernet"), to the
+; broadcast address until tdfsd answers. That is BOOTNE (tdosbootE.img).
+;
 ; Patch points (fixed offsets at the end of the 2 KB image):
 ;   SUFFIX  download suffix character (default 'Q')
 ;   COMBASE I/O base of the link UART (default 0x2F8 = COM2)
+;   NEBASE  I/O base of the NE2000 (NE2K build, default 0x300)
 
         bits 16
         cpu 8086
@@ -29,6 +35,7 @@ RUNSEG  equ 0x9000              ; where we run
 LOADSEG equ 0x0050              ; where the OS is loaded
 RXB     equ 0x1000              ; receive buffer (in RUNSEG, after the code)
 TXB     equ 0x0F00              ; transmit buffer (in RUNSEG, after the code)
+EFB     equ 0x1200              ; Ethernet frame buffer (NE2K)
 STACK   equ 0xFFFE
 
 start:
@@ -58,8 +65,12 @@ moved:
         ; COM1: 115200 8N1 for messages, link UART: same, FIFOs on
         mov dx, 0x3F8
         call uart_init
+%ifdef NE2K
+        call ne_init
+%else
         mov dx, [COMBASE]
         call uart_init
+%endif
 
         mov si, msg_hello
         call puts
@@ -218,6 +229,7 @@ uart_put:                       ; AL to UART at DX (base)
         out dx, al
         ret
 
+%ifndef NE2K
 link_put:                       ; AL to the link UART
         push dx
         mov dx, [COMBASE]
@@ -237,6 +249,8 @@ put_stuffed:                    ; AL, stuffed
         xor al, 0x20
         jmp link_put
 
+%endif
+
 ; ---- frames ---------------------------------------------------------------
 
 crc16:                          ; SI = data, CX = length -> BX = CRC
@@ -252,6 +266,7 @@ crc16:                          ; SI = data, CX = length -> BX = CRC
         loop .b
         ret
 
+%ifndef NE2K
 send_frame:                     ; TXB, CX = length without CRC
         push cx
         mov si, TXB
@@ -270,6 +285,8 @@ send_frame:                     ; TXB, CX = length without CRC
         mov al, FLAG
         jmp link_put
 
+%endif
+
 ticks:                          ; AX = BIOS tick count low word
         push ds
         xor ax, ax
@@ -278,6 +295,262 @@ ticks:                          ; AX = BIOS tick count low word
         pop ds
         ret
 
+%ifdef NE2K
+; ---- NE2000 (DP8390), polled, byte-wide remote DMA ------------------------
+
+NE_TXPG equ 0x40
+NE_RXST equ 0x46
+NE_RXSP equ 0x80
+
+ne_out:                         ; register BL := AL
+        push dx
+        mov dx, [NEBASE]
+        add dl, bl
+        out dx, al
+        pop dx
+        ret
+
+ne_in:                          ; AL := register BL
+        push dx
+        mov dx, [NEBASE]
+        add dl, bl
+        in al, dx
+        pop dx
+        ret
+
+ne_tab:                         ; register, value pairs, 0xFF ends
+        db 0x00, 0x21, 0x0E, 0x48, 0x0A, 0, 0x0B, 0, 0x0C, 0x20, 0x0D, 0x02
+        db 0x04, NE_TXPG, 0x01, NE_RXST, 0x03, NE_RXST, 0x02, NE_RXSP
+        db 0x07, 0xFF, 0x0F, 0
+        db 0x08, 0, 0x09, 0, 0x0A, 12, 0x0B, 0, 0x00, 0x0A, 0xFF
+ne_tab2:
+        db 0x00, 0x22, 0x0C, 0x04, 0x0D, 0x00, 0x07, 0xFF, 0xFF
+
+ne_set:                         ; SI = table
+        lodsb
+        cmp al, 0xFF
+        je .r
+        mov bl, al
+        lodsb
+        call ne_out
+        jmp ne_set
+.r:     ret
+
+ne_init:
+        mov dx, [NEBASE]
+        add dx, 0x1F
+        in al, dx
+        out dx, al              ; reset
+        mov cx, 0x4000
+.w:     mov bl, 7
+        call ne_in
+        test al, 0x80
+        jnz .rd
+        loop .w
+.rd:    mov si, ne_tab
+        call ne_set
+        mov dx, [NEBASE]        ; station address from the PROM
+        add dx, 0x10
+        mov di, mymac
+        mov cx, 6
+.p:     in al, dx
+        stosb
+        in al, dx
+        loop .p
+        mov bl, 7
+        mov al, 0x40
+        call ne_out
+        mov bl, 0
+        mov al, 0x61            ; page 1
+        call ne_out
+        mov si, mymac
+        mov bl, 1
+.pa:    lodsb
+        call ne_out
+        inc bl
+        cmp bl, 7
+        jb .pa
+.ma:    xor al, al              ; MAR0-7 (registers 8-15)
+        call ne_out
+        inc bl
+        cmp bl, 16
+        jb .ma
+        mov bl, 7               ; CURR
+        mov al, NE_RXST + 1
+        call ne_out
+        mov si, ne_tab2
+        jmp ne_set
+
+ne_dma:                         ; AX = card address, CX = count, BH = command
+        push ax
+        mov bl, 0x0A
+        mov al, cl
+        call ne_out
+        mov bl, 0x0B
+        mov al, ch
+        call ne_out
+        pop ax
+        push ax
+        mov bl, 0x08
+        call ne_out
+        mov bl, 0x09
+        mov al, ah
+        call ne_out
+        mov bl, 0
+        mov al, bh
+        call ne_out
+        pop ax
+        mov dx, [NEBASE]
+        add dx, 0x10
+        ret
+
+ne_dmaend:
+        mov bl, 0
+        mov al, 0x22
+        call ne_out
+        mov bl, 7
+        mov al, 0x40
+        jmp ne_out
+
+send_frame:                     ; TXB (type, seq, payload), CX = its length
+        mov di, EFB
+        mov si, peermac
+        movsw
+        movsw
+        movsw
+        mov si, mymac
+        movsw
+        movsw
+        movsw
+        mov ax, 0xB588          ; EtherType 0x88B5
+        stosw
+        mov ax, cx
+        sub ax, 2
+        stosw                   ; payload length
+        mov si, TXB
+        rep movsb
+        mov cx, di
+        sub cx, EFB
+        cmp cx, 60
+        jae .l
+        mov cx, 60
+.l:     push cx
+        mov ax, NE_TXPG * 256
+        mov bh, 0x12            ; remote write
+        call ne_dma
+        pop cx
+        push cx
+        mov si, EFB
+.o:     lodsb
+        out dx, al
+        loop .o
+        mov cx, 0x400
+.dw:    mov bl, 7
+        call ne_in
+        test al, 0x40
+        jnz .dd
+        loop .dw
+.dd:    call ne_dmaend
+        pop cx
+        mov bl, 0x04
+        mov al, NE_TXPG
+        call ne_out
+        mov bl, 0x05
+        mov al, cl
+        call ne_out
+        mov bl, 0x06
+        mov al, ch
+        call ne_out
+        mov bl, 0
+        mov al, 0x26            ; transmit
+        call ne_out
+        mov bl, 7
+        mov al, 0x0A
+        jmp ne_out
+
+recv_frame:                     ; -> RXB, CX = length (type, seq, payload); CF=1 timeout
+.get:   call ticks
+        sub ax, [deadline]
+        cmp ax, 18              ; about one second
+        jb .poll
+        call ticks
+        mov [deadline], ax
+        stc
+        ret
+.poll:  mov bl, 0
+        mov al, 0x62            ; page 1 for CURR
+        call ne_out
+        mov bl, 7
+        call ne_in
+        mov ah, al
+        mov bl, 0
+        mov al, 0x22
+        call ne_out
+        cmp ah, [nxtpkt]
+        je .get
+        mov ah, [nxtpkt]        ; ring header: status, next page, length
+        xor al, al
+        mov cx, 4
+        mov bh, 0x0A
+        call ne_dma
+        mov di, rxhdr
+        mov cx, 4
+.h:     in al, dx
+        stosb
+        loop .h
+        call ne_dmaend
+        mov cx, [rxhdr + 2]
+        sub cx, 4
+        cmp cx, 18 + 200
+        jbe .n
+        mov cx, 18 + 200
+.n:     push cx
+        mov ah, [nxtpkt]
+        mov al, 4
+        mov bh, 0x0A
+        call ne_dma
+        pop cx
+        push cx
+        mov di, EFB
+.r:     in al, dx
+        stosb
+        loop .r
+        call ne_dmaend
+        mov al, [rxhdr + 1]     ; free the ring up to the next frame
+        mov [nxtpkt], al
+        dec al
+        cmp al, NE_RXST
+        jae .b
+        mov al, NE_RXSP - 1
+.b:     mov bl, 3
+        call ne_out
+        pop cx
+        cmp cx, 18
+        jb .get
+        cmp word [EFB + 12], 0xB588
+        jne .get
+        mov ax, [EFB + 14]
+        add ax, 18
+        cmp ax, cx
+        ja .get
+        cmp word [EFB + 14], 200 - 2
+        ja .get
+        mov si, EFB + 6         ; learn tdfsd's address
+        mov di, peermac
+        movsw
+        movsw
+        movsw
+        mov cx, [EFB + 14]
+        add cx, 2               ; type, seq, payload
+        mov si, EFB + 16
+        mov di, RXB
+        push cx
+        rep movsb
+        pop cx
+        clc
+        ret
+
+%else
 recv_frame:                     ; -> RXB, CX = length without CRC; CF=1 timeout
         xor cx, cx              ; CX = bytes stored, -1 = not in a frame
         dec cx
@@ -339,6 +612,8 @@ recv_frame:                     ; -> RXB, CX = length without CRC; CF=1 timeout
         inc cx
         jmp .get
 
+%endif
+
 ; ---- data -------------------------------------------------------------------
 
 req_template:
@@ -351,16 +626,31 @@ req_template:
         db 0                    ; MSGLVL
         db 0                    ; MSGFCD
 
+%ifdef NE2K
+msg_hello: db 13, 10, "TurboDOS Ethernet boot", 0
+%else
 msg_hello: db 13, 10, "TurboDOS serial boot", 0
+%endif
 msg_go:    db 13, 10, 0
 msg_fail:  db " no system", 13, 10, 0
 
+%ifdef NE2K
+mymac:    times 6 db 0
+peermac:  times 6 db 0xFF
+nxtpkt:   db NE_RXST + 1
+rxhdr:    times 4 db 0
+%endif
 txseq:    db 0
 lastrx:   db 0xFF
 loadseg:  dw 0
 deadline: dw 0
 
-        times 2040 - ($ - $$) db 0
+        times 2038 - ($ - $$) db 0
+%ifdef NE2K
+NEBASE:  dw 0x300
+%else
+         dw 0
+%endif
 COMBASE: dw 0x2F8
 %ifndef SUFX
 %define SUFX 'Q'

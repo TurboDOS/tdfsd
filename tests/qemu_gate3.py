@@ -1,7 +1,7 @@
 """Phase 3 gate: a TurboDOS build inside the slave, and two slaves sharing a
 locked record.
 
-    python3 tests/qemu_gate3.py TOOLDIR [--ne2k]
+    python3 tests/qemu_gate3.py TOOLDIR [--ne2k | --eboot]
 
 TOOLDIR holds TASM.CMD, TLINK.CMD and the distribution .O modules (STDSLAVE.O
 included) serialized for this TLINK, as for scripts/sysgen.sh.  The script:
@@ -32,7 +32,7 @@ from qemu_smoke import Console, free_port, slave_qemu_args, system_file, transpo
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-EPORT = free_port() if "--ne2k" in sys.argv else None
+EPORT = free_port() if ("--ne2k" in sys.argv or "--eboot" in sys.argv) else None
 
 
 def qemu(lport, cport, index=0):

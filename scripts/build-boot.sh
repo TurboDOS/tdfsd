@@ -3,13 +3,19 @@
 #   scripts/build-boot.sh [OUTDIR [SUFFIX]]   (default: build/, Q)
 # SUFFIX Q gives tdosboot.img (OSSLAVEQ.SYS, serial link); another suffix
 # gives tdosbootX.img, which loads OSSLAVEX.SYS (N: the NE2000 system).
+# SUFFIX E builds BOOTNE instead: tdosbootE.img downloads OSSLAVEN.SYS
+# over the NE2000, so the machine needs no serial link at all.
 set -e
 cd "$(dirname "$0")/.."
 out=${1:-build}
 mkdir -p "$out"
 sfx=${2:-Q}
 if [ "$sfx" = Q ]; then name=tdosboot; else name=tdosboot$sfx; fi
-nasm -f bin -DSUFX="'$sfx'" -o "$out/bootser$([ "$sfx" = Q ] || echo $sfx).bin" boot/bootser.asm
+if [ "$sfx" = E ]; then
+    nasm -f bin -DNE2K -DSUFX="'N'" -o "$out/bootserE.bin" boot/bootser.asm
+else
+    nasm -f bin -DSUFX="'$sfx'" -o "$out/bootser$([ "$sfx" = Q ] || echo $sfx).bin" boot/bootser.asm
+fi
 bin="$out/bootser$([ "$sfx" = Q ] || echo $sfx).bin"
 dd if=/dev/zero of="$out/$name.img" bs=1024 count=1440 2>/dev/null
 dd if="$bin" of="$out/$name.img" conv=notrunc 2>/dev/null

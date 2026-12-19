@@ -24,19 +24,26 @@ def free_port():
     return p
 
 
+EBOOT = "--eboot" in sys.argv
+
+
 def slave_qemu_args(cport, lport, eport=None, index=0, snapshot=True):
     """QEMU command line for a slave: console on COM1 (TCP server CPORT),
     link on COM2 (tdfsd at LPORT). With EPORT the slave boots the N system
     and then talks to tdfsd over an NE2000 whose frames go to tdfsd's
     "ether = udp:127.0.0.1:EPORT" (QEMU -netdev dgram). INDEX makes the
-    MAC address unique when several slaves run."""
-    img = os.path.join(ROOT, "build", "tdosbootN.img" if eport else "tdosboot.img")
+    MAC address unique when several slaves run.  With --eboot on the
+    command line the slave also boots over the NE2000 (BOOTNE) and has no
+    serial link at all."""
+    eboot = EBOOT and eport
+    img = os.path.join(ROOT, "build", "tdosbootE.img" if eboot else "tdosbootN.img" if eport else "tdosboot.img")
     args = ["qemu-system-i386", "-machine", "isapc", "-cpu", "486", "-m", "4", "-display", "none",
             "-drive", "file=%s,format=raw,if=floppy%s" % (img, ",snapshot=on" if snapshot else ""),
             "-boot", "a", "-monitor", "none",
-            "-serial", "tcp:127.0.0.1:%d,server=on,wait=off" % cport,
-            "-chardev", "socket,id=tdfs,host=127.0.0.1,port=%d,reconnect=1,nodelay=on" % lport,
-            "-serial", "chardev:tdfs"]
+            "-serial", "tcp:127.0.0.1:%d,server=on,wait=off" % cport]
+    if not eboot:
+        args += ["-chardev", "socket,id=tdfs,host=127.0.0.1,port=%d,reconnect=1,nodelay=on" % lport,
+                 "-serial", "chardev:tdfs"]
     if eport:
         args += ["-netdev", "dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=%d,"
                  "remote.type=inet,remote.host=127.0.0.1,remote.port=%d" % (free_port(), eport),
