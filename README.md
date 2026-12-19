@@ -108,12 +108,16 @@ so the machine needs no serial link at all.
 `CKTVIO` drives QEMU's legacy virtio-net (`-machine pc`, `-device
 virtio-net-pci,disable-modern=on`) with the same Ethernet frames. It finds
 the device with the PCI BIOS (INT 1Ah), so it needs no 32-bit
-instructions, and keeps its rings and buffers at physical 0x90000-0x9C7FF,
-which `OSSLAVEV.PAR` leaves out of the memory table (TPA top 0x9000).
+instructions, and keeps its rings and buffers at physical 0x88000-0x9E7FF,
+which `OSSLAVEV.PAR` leaves out of the memory table (TPA top 0x8800). A
+legacy device sets the queue size itself (QEMU 10 gives 1024 entries,
+older versions 256), so the rings are laid out for the size it reports, up
+to 1024.
 `OSSLAVEV.SYS` (`sysgen.sh TOOLDIR build V`) boots over serial with
 `tdosbootV.img` (`build-boot.sh build V`), or over virtio-net itself with
 `tdosbootW.img` (`build-boot.sh build W`, BOOTVE: the loader built with
-`-DVIRTIO`, rings at physical 0x80000-0x88FFF, device reset before the
+`-DVIRTIO`, rings at physical 0x70000-0x7FFFF and buffers at
+0x86000-0x888FF, device reset before the
 jump). It is QEMU-only; the NE2000 is the path for real machines.
 
 ### Interrupts
