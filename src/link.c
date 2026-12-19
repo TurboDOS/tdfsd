@@ -93,6 +93,20 @@ static void send_frame(struct link *lk, uint8_t type, uint8_t seq, const uint8_t
     trace_frame(lk, 'T', raw, n - 2);
 }
 
+/* A DATA frame to a version 2 peer carries a pending ACK in its seq byte. */
+static void send_data(struct link *lk, const struct txmsg *m)
+{
+    uint8_t seq = (uint8_t)lk->txseq;
+    if (lk->ack_pending >= 0 && lk->peer_version >= 2) {
+        seq |= LK_PIGGY | (lk->ack_pending ? LK_PIGGY_SEQ : 0);
+        lk->ack_pending = -1;
+        lk->piggy_acks++;
+    }
+    if (lk->peer_version >= 2 && lk->txq_count > 1)
+        seq |= LK_ACKNOW; /* more queued: the peer should not hold its ACK */
+    send_frame(lk, FT_DATA, seq, m->data, m->len);
+}
+
 static void send_hello(struct link *lk, uint8_t seq)
 {
     uint8_t p[8];
@@ -111,6 +125,8 @@ void link_init(struct link *lk, int fd, int id, const char *peer)
     lk->id = id;
     snprintf(lk->peername, sizeof(lk->peername), "%s", peer);
     lk->last_rx_seq = -1;
+    lk->ack_pending = -1;
+    lk->peer_version = 1;
     if (!my_boot_id) {
         if (getrandom(&my_boot_id, sizeof(my_boot_id), 0) != sizeof(my_boot_id))
             my_boot_id = (uint32_t)getpid() * 2654435761u;
@@ -139,8 +155,7 @@ static void tx_kick(struct link *lk, uint64_t now)
 {
     if (lk->awaiting_ack || lk->txq_count == 0)
         return;
-    struct txmsg *m = &lk->txq[lk->txq_head];
-    send_frame(lk, FT_DATA, lk->txseq, m->data, m->len);
+    send_data(lk, &lk->txq[lk->txq_head]);
     lk->awaiting_ack = 1;
     lk->sends = 1;
     lk->retry_at = now + LK_RETRY_MS;
@@ -168,11 +183,23 @@ int link_send_msg(struct link *lk, const uint8_t *msg, int len, uint64_t now)
 static void link_reset(struct link *lk, const char *why)
 {
     lk->last_rx_seq = -1;
+    lk->ack_pending = -1;
     lk->txseq = 0;
     lk->awaiting_ack = 0;
     lk->txq_count = 0;
     lk->txq_head = 0;
     msg_link_reset(lk, why);
+}
+
+static void got_ack(struct link *lk, int seq, uint64_t now)
+{
+    if (lk->awaiting_ack && seq == lk->txseq) {
+        lk->awaiting_ack = 0;
+        lk->txseq ^= 1;
+        lk->txq_head = (lk->txq_head + 1) % LK_TXQ;
+        lk->txq_count--;
+        tx_kick(lk, now);
+    }
 }
 
 static void frame_in(struct link *lk, uint64_t now)
@@ -203,6 +230,9 @@ static void frame_in(struct link *lk, uint64_t now)
 
     switch (type) {
     case FT_DATA:
+        if (seq & LK_PIGGY)
+            got_ack(lk, (seq & LK_PIGGY_SEQ) ? 1 : 0, now);
+        seq &= 1;
         if (seq == lk->last_rx_seq) {
             send_frame(lk, FT_ACK, seq, NULL, 0); /* duplicate */
             return;
@@ -213,17 +243,16 @@ static void frame_in(struct link *lk, uint64_t now)
             return;
         }
         lk->last_rx_seq = seq;
-        send_frame(lk, FT_ACK, seq, NULL, 0);
+        /* The reply, if msg_receive sends one now, carries the ACK. */
+        lk->ack_pending = seq;
         msg_receive(lk, pl, plen, now);
+        if (lk->ack_pending >= 0) {
+            send_frame(lk, FT_ACK, seq, NULL, 0);
+            lk->ack_pending = -1;
+        }
         break;
     case FT_ACK:
-        if (lk->awaiting_ack && seq == lk->txseq) {
-            lk->awaiting_ack = 0;
-            lk->txseq ^= 1;
-            lk->txq_head = (lk->txq_head + 1) % LK_TXQ;
-            lk->txq_count--;
-            tx_kick(lk, now);
-        }
+        got_ack(lk, seq, now);
         break;
     case FT_HELLO: {
         if (plen < 8)
@@ -241,6 +270,7 @@ static void frame_in(struct link *lk, uint64_t now)
             lk->peer_known = 1;
             lk->peer_boot = boot;
         }
+        lk->peer_version = pl[0];
         lk->hello_ok = 1;
         if (seq == 0)
             send_hello(lk, 1);
@@ -325,8 +355,7 @@ void link_timer(struct link *lk, uint64_t now)
             lk->txq_count--;
             tx_kick(lk, now);
         } else {
-            struct txmsg *m = &lk->txq[lk->txq_head];
-            send_frame(lk, FT_DATA, lk->txseq, m->data, m->len);
+            send_data(lk, &lk->txq[lk->txq_head]);
             lk->sends++;
             lk->retry_at = now + LK_RETRY_MS;
             logmsg(2, "link %d: resend %d", lk->id, lk->sends);

@@ -74,7 +74,9 @@ void trace_frame(struct link *lk, int dir, const uint8_t *f, int n)
     if (!tracef && verbose < 3)
         return;
     FILE *o = tracef ? tracef : stderr;
-    fprintf(o, "%llu link%d %c %-5s seq=%d len=%d", (unsigned long long)now_ms(), lk->id, dir,
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    fprintf(o, "%llu.%06ld link%d %c %-5s seq=%d len=%d", (unsigned long long)ts.tv_sec, ts.tv_nsec / 1000, lk->id, dir,
             f[0] <= 5 ? tn[f[0]] : "?", f[1], n - 2);
     for (int i = 2; i < n; i++)
         fprintf(o, "%s%02X", (i - 2) % 16 == 0 ? "\n    " : " ", f[i]);

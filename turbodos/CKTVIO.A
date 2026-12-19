@@ -26,6 +26,7 @@
 F_DATA	==	1
 F_ACK	==	2
 F_HELLO	==	3
+TACKD	==	2			; ticks an ACK may wait to ride on a DATA
 F_PING	==	4
 F_PONG	==	5
 TMORTX	==	25			; ticks to wait for an ACK (500 ms)
@@ -57,7 +58,7 @@ VHDR	==	10			; virtio-net header in front of each frame
 ;
 PEERAD::WORD	0x0101			; patch point: address of tdfsd
 ;
-HELPL:	BYTE	1,0			; HELLO payload: version 1, flags 0
+HELPL:	BYTE	2,0			; HELLO payload: version 2, flags 0
 HELNOD::WORD	0x0100			; patch point: our address in HELLO
 MYBOOT:	WORD	0,0			; our boot id
 ;
@@ -89,6 +90,9 @@ TXMSG:	WORD	0			; message being sent
 TXSTRT:	WORD	0			; tick when the current send started
 TXBUSY:	BYTE	0			; 0xFF = the device is in use by a sender
 ACKP:	BYTE	0xFF			; ACK to send (seq), 0xFF = none
+ACKT:	WORD	0			; tick when ACKP was set
+ACKNW:	BYTE	0			; seq byte of the last DATA received
+PEERV:	BYTE	1			; protocol version of the peer (HELLO)
 PONGP:	BYTE	0			; 0xFF = PONG to send
 PINGP:	BYTE	0			; 0xFF = PING to send
 HELLOP:	BYTE	0xFF			; HELLO to send (seq), 0xFF = none
@@ -369,6 +373,7 @@ __TX:	MOV	ACKED,=0
 	XOR	CH,CH
 	MOV	AL,=F_DATA
 	MOV	AH,TXSEQ
+	CALL	PIGGY
 	CALL	TXFRM
 	CALL	SNDCTL
 	POP	SI
@@ -399,6 +404,22 @@ __OK:	XOR	TXSEQ,=1
 	XOR	AL,AL
 	POP	DI
 	RET
+;
+;	PIGGY: let the DATA frame (seq byte in AH) carry a pending ACK:
+;	bit 7 = ACK present, bit 6 = the seq acknowledged. BX destroyed.
+;
+PIGGY:	CMP	ACKP,=0xFF
+	JZ	__X
+	CMP	PEERV,=2
+	JB	__X
+	MOV	BL,ACKP
+	AND	BL,=1
+	ROR	BL,=1
+	ROR	BL,=1
+	OR	BL,=0x80
+	OR	AH,BL
+	MOV	ACKP,=0xFF
+__X:	RET
 ;
 ;	TXGET: take the transmitter (TXBUSY), giving way while it is in use
 ;
@@ -529,7 +550,9 @@ FRAMEIN:
 	CMP	AL,=F_ACK
 	JZ	FACK
 	CMP	AL,=F_HELLO
-	JZ	FHELLO
+	JNZ	__NH
+	JMP	FHELLO
+__NH:
 	CMP	AL,=F_PING
 	JNZ	__X
 	MOV	PONGP,=0xFF
@@ -540,9 +563,24 @@ FACK:	CMP	AH,TXSEQ
 	MOV	ACKED,=0xFF
 __X:	RET
 ;
-FDATA:	CMP	AH,LASTRX
+FDATA:	TEST	AH,=0x80		; an ACK rides on this DATA?
+	JZ	__SQ
+	MOV	AL,AH			; bit 6 = the seq it acknowledges
+	ROL	AL,=1
+	ROL	AL,=1
+	AND	AL,=1
+	CMP	AL,TXSEQ
+	JNZ	__SQ
+	MOV	ACKED,=0xFF
+__SQ:	MOV	ACKNW,AH		; bit 5: more DATA queued, ACK at once
+	AND	AH,=1
+	MOV	RBUF+1,AH
+	CMP	AH,LASTRX
 	JNZ	__NEW
-	MOV	ACKP,AH			; duplicate: ACK again
+	MOV	ACKP,AH			; duplicate: ACK again, at once
+	MOV	AX,PCTICK#
+	SUB	AX,=TACKD
+	MOV	ACKT,AX
 	RET
 __NEW:	CMP	SLOTF,=0
 	JNZ	__X			; no room: no ACK, peer retries
@@ -566,6 +604,11 @@ __NEW:	CMP	SLOTF,=0
 	MOV	AL,RBUF+1
 	MOV	LASTRX,AL
 	MOV	ACKP,AL
+	MOV	AX,PCTICK#		; a version 2 peer gets it on our next DATA
+	TEST	ACKNW,=0x20		; unless it has more to send
+	JZ	__AT
+	SUB	AX,=TACKD
+__AT:	MOV	ACKT,AX
 	MOV	BX,&RXSPH
 	CALL	SIGNAL#
 __X:	RET
@@ -573,6 +616,8 @@ __X:	RET
 FHELLO:	CMP	CX,=10
 	JB	__X
 	MOV	SI,&RBUF
+	MOV	AL,2[SI]		; peer protocol version
+	MOV	PEERV,AL
 	MOV	AX,6[SI]		; peer boot id
 	MOV	DX,8[SI]
 	CMP	PEERKN,=0
@@ -636,7 +681,13 @@ __X:	RET
 SNDCTL:	PUSH	SI
 	CMP	ACKP,=0xFF
 	JZ	__1
-	MOV	AH,ACKP
+	CMP	PEERV,=2
+	JB	__AK			; version 1 peer: ACK at once
+	MOV	AX,PCTICK#
+	SUB	AX,ACKT
+	CMP	AX,=TACKD
+	JB	__1			; give our next DATA a chance to carry it
+__AK:	MOV	AH,ACKP
 	MOV	ACKP,=0xFF
 	MOV	AL,=F_ACK
 	XOR	CX,CX

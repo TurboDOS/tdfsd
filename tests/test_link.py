@@ -67,10 +67,35 @@ class TdfsdTest(unittest.TestCase):
         q = P.Peer(self.port)
         t, seq, pl = q.expect(P.HELLO)
         ver, flags, node, boot = struct.unpack("<BBHI", pl)
-        self.assertEqual((ver, node), (1, 0x0101))
+        self.assertEqual((ver, node), (2, 0x0101))
         # without an answer the server repeats its HELLO about once a second
         t, seq, pl2 = q.expect(P.HELLO, timeout=2.0)
         self.assertEqual(pl, pl2)
+        q.close()
+
+    def test_piggyback_ack(self):
+        """Version 2 peer: the reply DATA carries the ACK of the request, and
+        the next request carries the ACK of the reply; no ACK frames."""
+        q = P.Peer(self.port)
+        q.expect(P.HELLO)
+        q.send(P.HELLO, 1, struct.pack("<BBHI", 2, 0, q.node, 0x2222))
+        seq, data = 0, b""
+        pending = None  # seq of the last reply, to ACK on the next DATA
+        for _ in range(4):
+            s = seq if pending is None else seq | 0x80 | (pending << 6)
+            q.send(P.DATA, s, P.message(pid=0, oid=0, opr=0, body=b"Q"))
+            f = q.recv_frame(auto=False)
+            self.assertIsNotNone(f)
+            self.assertEqual(f[0], P.DATA, "expected the reply, not a separate ACK")
+            self.assertEqual(f[1] & 0x80, 0x80)
+            self.assertEqual((f[1] >> 6) & 1, seq)
+            pending = f[1] & 1
+            data += f[2][11:]
+            seq ^= 1
+        self.assertEqual(data[:300], self.image)
+        # a lone ACK for the last reply: nothing is resent
+        q.send(P.ACK, pending)
+        self.assertIsNone(q.recv_frame(timeout=0.8, auto=False))
         q.close()
 
     def test_ping(self):

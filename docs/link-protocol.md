@@ -1,4 +1,4 @@
-# tdfsd link protocol, version 1
+# tdfsd link protocol, version 2
 
 The link carries TurboDOS network messages between one TurboDOS machine
 (a QEMU PC, a 16550 UART) and the Linux server `tdfsd` (a TCP socket). It
@@ -26,9 +26,9 @@ carried unchanged.
 
 | Type | Name  | seq | Payload |
 |------|-------|-----|---------|
-| 0x01 | DATA  | 0 or 1, alternating per direction | One TurboDOS message: the 11-byte header and body, exactly MSGLEN bytes (at most 184) |
+| 0x01 | DATA  | bit 0: 0 or 1, alternating per direction; bits 7, 6, 5: see "ACK carried in DATA" | One TurboDOS message: the 11-byte header and body, exactly MSGLEN bytes (at most 184) |
 | 0x02 | ACK   | seq of the DATA frame being acknowledged | none |
-| 0x03 | HELLO | 0 = please answer, 1 = answer | version (1 byte, = 1), flags (1 byte, 0), node address (2 bytes, little endian), boot id (4 bytes) |
+| 0x03 | HELLO | 0 = please answer, 1 = answer | version (1 byte, 2; boot loaders send 1), flags (1 byte, 0), node address (2 bytes, little endian), boot id (4 bytes) |
 | 0x04 | PING  | 0 | none |
 | 0x05 | PONG  | 0 | none |
 
@@ -48,6 +48,37 @@ Unknown types are ignored.
 * A receiver acknowledges a new DATA frame only once it has stored it. If it
   has no free buffer it sends nothing, and the sender's retry is the flow
   control.
+
+## ACK carried in DATA (version 2)
+
+A TurboDOS exchange is a request and its reply, so in version 1 every
+exchange cost four frames: request, ACK, reply, ACK. Between two version 2
+sides (each has seen the other's HELLO with version 2 or more) a DATA frame
+may carry the ACK of a DATA frame going the other way, in its seq byte:
+
+| Bit | Meaning |
+|-----|---------|
+| 0   | this frame's sequence bit |
+| 5   | the sender has more DATA queued: acknowledge this frame at once |
+| 6   | the seq being acknowledged (valid when bit 7 is set) |
+| 7   | this frame also acknowledges a DATA frame |
+
+* A receiver acts on bits 7 and 6 exactly as on an ACK frame, before it
+  looks at the DATA itself. Only an ACK that has not been sent yet is carried
+  in this way.
+* tdfsd answers most requests at once, so it carries the ACK in the reply.
+  If a request produces no reply straight away (a suspend wait, for example),
+  tdfsd sends a plain ACK.
+* The TurboDOS drivers hold an ACK for up to 2 ticks (40 ms) so that the next
+  request can carry it, and send a plain ACK after that. A DATA frame with
+  bit 5 set, or a duplicate, is acknowledged at once. tdfsd sets bit 5 when it
+  has more messages queued for that link, as when it sends a program in
+  several records.
+* A version 1 side never sets bits 5-7 and is always sent plain ACKs. The
+  boot loaders are version 1.
+
+An exchange now costs two frames: request (carrying the ACK of the previous
+reply) and reply (carrying the ACK of the request).
 
 ## HELLO and peer restarts
 

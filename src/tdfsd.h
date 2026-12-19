@@ -20,7 +20,10 @@
 #define FT_PING 0x04
 #define FT_PONG 0x05
 
-#define LK_VERSION 1
+#define LK_VERSION 2 /* 2: DATA frames may carry an ACK (seq bits 7, 6) */
+#define LK_PIGGY 0x80
+#define LK_PIGGY_SEQ 0x40
+#define LK_ACKNOW 0x20 /* sender has more DATA queued: ACK at once */
 #define LK_MAXFRAME 196   /* type + seq + payload + crc, unstuffed */
 #define LK_MAXMSG 184     /* largest TurboDOS message (MSGLEN 0xB8) */
 #define LK_RETRY_MS 500
@@ -122,6 +125,8 @@ struct link {
     int esc;
     int overflow;
     int last_rx_seq;      /* -1 = none */
+    int ack_pending;      /* -1 = none, else seq of a DATA not yet acknowledged */
+    int peer_version;     /* from the peer's HELLO */
 
     /* transmit side */
     uint8_t txseq;
@@ -150,7 +155,7 @@ struct link {
     uint32_t dl_records;
 
     /* statistics */
-    unsigned long rx_frames, tx_frames, bad_frames;
+    unsigned long rx_frames, tx_frames, bad_frames, piggy_acks;
 };
 
 /* link.c */
