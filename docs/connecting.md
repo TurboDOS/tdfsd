@@ -180,9 +180,12 @@ qemu-system-i386 -machine pc -cpu 486 -m 4 -display none \
     -device virtio-net-pci,netdev=n0,disable-modern=on,mac=52:54:00:00:02:01
 ```
 
-The driver keeps its rings at physical 0x90000-0x9C7FF, and the boot loader
-keeps its rings at 0x80000-0x88FFF. `OSSLAVEV.SYS` leaves that memory out of
-TurboDOS's memory table.
+The driver keeps its rings and buffers at physical 0x88000-0x9E7FF, and
+`OSSLAVEV.SYS` leaves that memory out of TurboDOS's memory table. The boot
+loader keeps its rings at 0x70000-0x7FFFF and its buffers at
+0x86000-0x888FF, and resets the device before it starts TurboDOS. The
+rings take room for 1024-entry queues, the size QEMU 10 gives a legacy
+virtio-net device.
 
 ## 4. A Z80 TurboDOS master on RomWBW (RC2014, SC126)
 
