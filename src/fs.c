@@ -40,7 +40,7 @@
 #define A_T3 0x20 /* archived */
 
 #define MAXREC 0x100000u /* 1,048,576 records = 128 MB */
-#define NHANDLES 128
+#define NHANDLES 512
 #define TOKEN0 'T'
 #define TOKEN1 'D'
 
@@ -57,14 +57,35 @@
 
 /* ---- handles ----------------------------------------------------------- */
 
+/* Open modes as access and deny bits: exclusive = access RW deny RW,
+ * shared = access RW, read-only = access R deny W (deny nothing with the
+ * mixed-mode COMPAT flag), permissive = access R plus a write lock taken on
+ * the first write.  Two opens of one file by different owners conflict when
+ * one's access meets the other's deny. */
+#define ACC_R 1
+#define ACC_W 2
+#define MODE_PERM 0x10   /* permissive */
+#define MODE_SHARED 0x20 /* record locks honoured */
+
+struct lock {
+    uint64_t start, len;
+    int bytes; /* 0 = 128-byte records (C42), 1 = byte region (T46) */
+};
+
 struct handle {
     int used;
     uint16_t gen;
     int fd;
-    int writable; /* host fd opened O_RDWR */
-    int ro_mode;  /* opened in read-only mode (f6) */
+    int writable; /* host fd opened O_RDWR, file and drive writable */
+    uint8_t acc, deny, mode;
+    int wlock;    /* permissive: this open has written */
+    int all_lock; /* C42 all-inclusive lock */
+    struct lock *locks;
+    int nlocks, caplocks;
+    dev_t dev;
+    ino_t ino;
     int drv, user;
-    int link;     /* owning link id */
+    int link;     /* owner: link id and session key */
     uint8_t sess[5];
     uint64_t lru;
     char path[PATH_MAX];
@@ -112,12 +133,56 @@ static struct session *session_get(struct link *lk, const uint8_t *q, int create
     return s;
 }
 
+static int locks_released;
+
 static void handle_close(struct handle *h)
 {
     if (!h->used)
         return;
+    if (h->nlocks || h->all_lock || h->deny || h->wlock)
+        locks_released = 1;
     close(h->fd);
+    free(h->locks);
+    h->locks = NULL;
+    h->nlocks = h->caplocks = 0;
     h->used = 0;
+}
+
+static int same_owner(const struct handle *a, const struct handle *b)
+{
+    return a->link == b->link && !memcmp(a->sess, b->sess, 5);
+}
+
+static int same_file(const struct handle *a, const struct handle *b)
+{
+    return a->dev == b->dev && a->ino == b->ino;
+}
+
+/* Is the file at PATH open by anyone but (link, key)? */
+static int open_by_other(const char *path, int link, const uint8_t *key)
+{
+    struct stat st;
+    if (stat(path, &st))
+        return 0;
+    for (int i = 0; i < NHANDLES; i++) {
+        struct handle *h = &handles[i];
+        if (h->used && h->dev == st.st_dev && h->ino == st.st_ino && !(h->link == link && !memcmp(h->sess, key, 5)))
+            return 1;
+    }
+    return 0;
+}
+
+/* Close this owner's handles on PATH (implicit close before delete etc.) */
+static void close_own(const char *path, int link, const uint8_t *key)
+{
+    struct stat st;
+    if (stat(path, &st))
+        return;
+    for (int i = 0; i < NHANDLES; i++) {
+        struct handle *h = &handles[i];
+        if (h->used && h->dev == st.st_dev && h->ino == st.st_ino && h->link == link && !memcmp(h->sess, key, 5))
+            handle_close(h);
+    }
 }
 
 static void session_free(struct session *s)
@@ -134,8 +199,25 @@ static void session_free(struct session *s)
     free(s);
 }
 
+/* Lock requests that wait (COMPAT "suspend" flag) until a lock is released */
+struct pend {
+    struct pend *next;
+    struct link *lk;
+    int len;
+    uint8_t msg[LK_MAXMSG];
+};
+static struct pend *pending;
+
 void fs_link_reset(struct link *lk)
 {
+    for (struct pend **pp = &pending; *pp;) {
+        if ((*pp)->lk == lk) {
+            struct pend *d = *pp;
+            *pp = d->next;
+            free(d);
+        } else
+            pp = &(*pp)->next;
+    }
     struct session *s = sessions, *n;
     for (; s; s = n) {
         n = s->next;
@@ -487,21 +569,29 @@ static void put_token(uint8_t *fcb, struct handle *h)
     fcb[F_D0 + 4] = h->gen & 0xFF;
     fcb[F_D0 + 5] = h->gen >> 8;
     fcb[F_D0 + 6] = (uint8_t)h->user;
-    fcb[F_D0 + 7] = (uint8_t)h->ro_mode;
+    fcb[F_D0 + 7] = (uint8_t)(h->acc | h->deny << 2 | h->mode);
 }
 
+/* mode byte as kept in the token: access (bits 0-1), deny (2-3), flags */
 static struct handle *handle_new(struct link *lk, struct session *s, const char *path, int drv, int user,
-                                 int ro_mode)
+                                 uint8_t modebyte, int check)
 {
     struct handle *h = NULL;
     for (int i = 0; i < NHANDLES && !h; i++)
         if (!handles[i].used)
             h = &handles[i];
-    if (!h) { /* evict the least recently used: its FCB will reopen by name */
-        h = &handles[0];
-        for (int i = 1; i < NHANDLES; i++)
-            if (handles[i].lru < h->lru)
-                h = &handles[i];
+    if (!h) { /* evict the least recently used plain open: its FCB reopens by name */
+        for (int i = 0; i < NHANDLES; i++) {
+            struct handle *c = &handles[i];
+            if (c->deny || c->nlocks || c->all_lock || c->wlock)
+                continue;
+            if (!h || c->lru < h->lru)
+                h = c;
+        }
+        if (!h) {
+            logmsg(0, "out of file handles");
+            return NULL;
+        }
         handle_close(h);
     }
     int writable = 1;
@@ -513,19 +603,46 @@ static struct handle *handle_new(struct link *lk, struct session *s, const char 
     if (fd < 0)
         return NULL;
     struct stat st;
-    if (fstat(fd, &st) == 0 && host_ro(&st))
+    if (fstat(fd, &st)) {
+        close(fd);
+        return NULL;
+    }
+    if (host_ro(&st))
         writable = 0; /* t1, even for root */
-    memset(h, 0, sizeof(*h));
-    h->used = 1;
-    h->gen = ++gen_counter;
-    h->fd = fd;
-    h->writable = writable && !cfg.drive_ro[drv];
-    h->ro_mode = ro_mode;
-    h->drv = drv;
-    h->user = user;
-    h->link = lk->id;
+    struct handle n;
+    memset(&n, 0, sizeof(n));
+    n.used = 1;
+    n.fd = fd;
+    n.writable = writable && !cfg.drive_ro[drv];
+    n.acc = modebyte & 3;
+    n.deny = (modebyte >> 2) & 3;
+    n.mode = modebyte & (MODE_PERM | MODE_SHARED);
+    if (!n.writable && (n.acc & ACC_W)) { /* read-only file: read-only mode */
+        n.acc = ACC_R;
+        n.deny = 0;
+        n.mode &= ~MODE_SHARED;
+    }
+    n.dev = st.st_dev;
+    n.ino = st.st_ino;
+    n.drv = drv;
+    n.user = user;
+    n.link = lk->id;
     if (s)
-        memcpy(h->sess, s->key, 5);
+        memcpy(n.sess, s->key, 5);
+    if (check) {
+        for (int i = 0; i < NHANDLES; i++) {
+            struct handle *o = &handles[i];
+            if (!o->used || !same_file(o, &n) || same_owner(o, &n))
+                continue;
+            if ((n.acc & o->deny) || (o->acc & n.deny)) {
+                logmsg(1, "%s: open refused, in use by link %d", path, o->link);
+                close(fd);
+                return NULL;
+            }
+        }
+    }
+    *h = n;
+    h->gen = ++gen_counter;
     h->lru = ++lru_clock;
     snprintf(h->path, sizeof(h->path), "%s", path);
     return h;
@@ -544,8 +661,8 @@ static struct handle *fcb_handle(struct link *lk, struct session *s, uint8_t *fc
     int guser;
     if (find_open(drv, user, fcb + 1, path, sizeof(path), &guser))
         return NULL;
-    int ro_mode = fcb[F_D0] == TOKEN0 && fcb[F_D0 + 1] == TOKEN1 ? fcb[F_D0 + 7] : 0;
-    h = handle_new(lk, s, path, drv, guser, ro_mode);
+    uint8_t mode = fcb[F_D0] == TOKEN0 && fcb[F_D0 + 1] == TOKEN1 ? fcb[F_D0 + 7] : (ACC_R | ACC_W);
+    h = handle_new(lk, s, path, drv, guser, mode, 0);
     if (h) {
         put_token(fcb, h);
         logmsg(2, "reopened %s by name", path);
@@ -581,10 +698,31 @@ static void clear_archive(struct handle *h)
         attr_set(h->path, a & ~A_T3);
 }
 
+/* 8 if another owner's lock or open mode stops this open writing REC */
+static int write_blocked(struct handle *h, uint32_t rec)
+{
+    for (int i = 0; i < NHANDLES; i++) {
+        struct handle *o = &handles[i];
+        if (!o->used || o == h || !same_file(o, h) || same_owner(o, h))
+            continue;
+        if (o->all_lock || ((h->mode & MODE_PERM) && ((o->deny & ACC_W) || o->wlock)))
+            return 8;
+        for (int k = 0; k < o->nlocks; k++)
+            if (!o->locks[k].bytes && rec >= o->locks[k].start && rec < o->locks[k].start + o->locks[k].len)
+                return 8;
+    }
+    return 0;
+}
+
 static int rec_write(struct handle *h, uint32_t rec, const uint8_t *buf)
 {
-    if (!h->writable || h->ro_mode)
+    if (!h->writable || (!(h->acc & ACC_W) && !(h->mode & MODE_PERM)))
         return 2;
+    int b = write_blocked(h, rec);
+    if (b)
+        return b;
+    if (h->mode & MODE_PERM)
+        h->wlock = 1;
     if (pwrite(h->fd, buf, 128, (off_t)rec * 128) != 128) {
         logmsg(0, "%s: write failed: %s", h->path, strerror(errno));
         return 2;
@@ -611,17 +749,47 @@ static int drive_ok(int drv)
     return drv >= 0 && drv < 16 && cfg.drive[drv][0];
 }
 
-/* Open mode from the interface attributes f5/f6 and the COMPAT byte:
- * returns 1 for read-only mode. */
-static int open_ro_mode(const uint8_t *fcb)
+#define M_EXCL (ACC_R | ACC_W | (ACC_R | ACC_W) << 2)
+#define M_SHARED (ACC_R | ACC_W | MODE_SHARED)
+#define M_PERM (ACC_R | MODE_PERM)
+
+static uint8_t m_readonly(const uint8_t *fcb)
+{
+    return (fcb[F_COMPAT] & 0x10) ? ACC_R : (ACC_R | ACC_W << 2); /* mixed-mode flag */
+}
+
+/* Open mode from the interface attributes f5/f6 and the COMPAT flags
+ * (Programmer's Guide, File Locks). */
+static uint8_t open_mode(const uint8_t *fcb, int make)
 {
     int f5 = (fcb[5] & 0x80) != 0, f6 = (fcb[6] & 0x80) != 0;
     int perm = (fcb[F_COMPAT] & 0x80) != 0;
-    if (f6 && !f5)
-        return 1;
-    if (f6 && f5)
-        return !perm;
-    return 0;
+    if (make)
+        return f5 ? M_SHARED : perm ? M_PERM : M_EXCL;
+    if (!f6)
+        return f5 ? M_SHARED : perm ? M_PERM : M_EXCL;
+    if (!f5)
+        return m_readonly(fcb);
+    return perm ? M_EXCL : m_readonly(fcb);
+}
+
+/* T44/T45 sharing vector: DR DW DC DP | AR AW AC AP */
+static uint8_t share_mode(uint8_t v)
+{
+    uint8_t m = 0;
+    if (v & 0x0B)
+        m |= ACC_R;
+    if (v & 0x04)
+        m |= ACC_W;
+    if (v & 0x80)
+        m |= ACC_R << 2;
+    if (v & 0x40)
+        m |= ACC_W << 2;
+    if (!(m & 3))
+        m |= ACC_R;
+    if ((m & ACC_W) && !(m & (ACC_W << 2)))
+        m |= MODE_SHARED;
+    return m;
 }
 
 static int c_open(struct rq *q)
@@ -636,14 +804,15 @@ static int c_open(struct rq *q)
     struct handle *old = token_handle(fcb);
     if (old && !strcmp(old->path, path))
         handle_close(old);
-    struct handle *h = handle_new(q->lk, q->s, path, q->drv, guser, open_ro_mode(fcb));
+    uint8_t mode = q->fn == 44 ? share_mode(q->r[M_CH]) : open_mode(fcb, 0);
+    struct handle *h = handle_new(q->lk, q->s, path, q->drv, guser, mode, 1);
     if (!h)
         return 0xFF;
     uint8_t last = 0;
     uint32_t nrec = handle_nrec(h, &last);
     uint32_t ext = (uint32_t)(fcb[F_S2] & 0x3F) * 32 + (fcb[F_EX] & 0x1F);
-    if (q->fn == 15)
-        ext = fcb[F_EX] & 0x1F; /* C15 zeroes S2 */
+    if (q->fn != 44)
+        ext = fcb[F_EX] & 0x1F; /* C15 zeroes S2; T44 does not */
     if (ext > 0 && ext * 128 >= nrec) {
         handle_close(h);
         return 0xFF;
@@ -659,6 +828,17 @@ static int c_open(struct rq *q)
     uint8_t cr = fcb[F_CR];
     fcb_set_pos(fcb, ext * 128, nrec);
     fcb[F_CR] = want_bytes ? last : cr;
+    if (q->fn == 44 && q->r[M_BL] == 1)
+        fcb[F_CR] = last;
+    if (q->fn == 44 && q->r[M_BL] == 0xFF) {
+        struct stat hs;
+        fstat(h->fd, &hs);
+        uint32_t len = hs.st_size > 0xFFFFFFFF ? 0xFFFFFFFF : (uint32_t)hs.st_size;
+        fcb[F_CR] = len & 0xFF;
+        fcb[F_R0] = (len >> 8) & 0xFF;
+        fcb[F_R0 + 1] = (len >> 16) & 0xFF;
+        fcb[F_R0 + 2] = (len >> 24) & 0xFF;
+    }
     put_token(fcb, h);
     return 0;
 }
@@ -683,12 +863,13 @@ static int c_make(struct rq *q)
         return 0xFF;
     }
     close(fd);
-    struct handle *h = handle_new(q->lk, q->s, path, q->drv, q->user, 0);
+    uint8_t mode = q->fn == 45 ? share_mode(q->r[M_CH]) : open_mode(fcb, 1);
+    struct handle *h = handle_new(q->lk, q->s, path, q->drv, q->user, mode, 1);
     if (!h)
         return 0xFF;
     for (int i = 1; i <= 11; i++)
         fcb[i] = (uint8_t)toupper(fcb[i] & 0x7F) | ((i >= 5 && i <= 8) ? (fcb[i] & 0x80) : 0);
-    uint32_t ext = (uint32_t)(fcb[F_S2] & 0x3F) * 32 + (fcb[F_EX] & 0x1F);
+    uint32_t ext = (uint32_t)(q->fn == 45 ? (fcb[F_S2] & 0x3F) : 0) * 32 + (fcb[F_EX] & 0x1F);
     uint8_t cr = fcb[F_CR];
     fcb[F_S1] = 0;
     fcb_set_pos(fcb, ext * 128, 0);
@@ -713,12 +894,6 @@ static int c_close(struct rq *q)
     return 0xFF;
 }
 
-static void close_path(const char *path)
-{
-    for (int i = 0; i < NHANDLES; i++)
-        if (handles[i].used && !strcmp(handles[i].path, path))
-            handle_close(&handles[i]);
-}
 
 static int c_delete(struct rq *q)
 {
@@ -738,7 +913,11 @@ static int c_delete(struct rq *q)
         char path[PATH_MAX];
         if (find_file(q->drv, q->user, v[i].name, path, sizeof(path)))
             continue;
-        close_path(path);
+        if (open_by_other(path, q->lk->id, q->s->key)) {
+            logmsg(1, "%s: in use, not deleted", path);
+            continue;
+        }
+        close_own(path, q->lk->id, q->s->key);
         if (unlink(path) == 0) {
             done++;
             logmsg(2, "deleted %s", path);
@@ -765,7 +944,9 @@ static int c_rename(struct rq *q)
     if (find_file(q->drv, q->user, fcb + 17, tmp, sizeof(tmp)) == 0 && strcmp(tmp, from))
         return 0xFF; /* new name exists */
     snprintf(to, sizeof(to), "%s/%s", dir, name);
-    close_path(from);
+    if (open_by_other(from, q->lk->id, q->s->key))
+        return 0xFF;
+    close_own(from, q->lk->id, q->s->key);
     if (rename(from, to)) {
         logmsg(0, "rename %s -> %s failed: %s", from, to, strerror(errno));
         return 0xFF;
@@ -784,7 +965,9 @@ static int c_setattr(struct rq *q)
         return 0xFF;
     if (find_file(q->drv, q->user, fcb + 1, path, sizeof(path)))
         return 0xFF;
-    close_path(path);
+    if (open_by_other(path, q->lk->id, q->s->key))
+        return 0xFF;
+    close_own(path, q->lk->id, q->s->key);
     struct stat st;
     if (stat(path, &st))
         return 0xFF;
@@ -916,19 +1099,136 @@ static int c_writerand(struct rq *q)
     return 0;
 }
 
-static int c_lock(struct rq *q)
+static void lock_add(struct handle *h, uint64_t start, uint64_t len, int bytes)
 {
-    /* Phase 3 adds real record locks.  Position as C33 would, then succeed. */
+    if (h->nlocks == h->caplocks) {
+        h->caplocks = h->caplocks ? h->caplocks * 2 : 8;
+        h->locks = realloc(h->locks, (size_t)h->caplocks * sizeof(*h->locks));
+    }
+    h->locks[h->nlocks++] = (struct lock){start, len, bytes};
+}
+
+/* C42 lock / C43 unlock: CH+1 records from the random record number. */
+static int c_lock(struct rq *q, int unlock)
+{
     uint8_t *fcb = q->fcb;
-    uint32_t rec = fcb_rr(fcb);
-    if (rec == 0xFFFFFF || (fcb[F_COMPAT] & 0x08))
-        return 0;
-    if (rec >= MAXREC)
-        return 6;
     struct handle *h = fcb_handle(q->lk, q->s, fcb, q->drv, q->user);
     if (!h)
         return 0xFF;
-    fcb_set_pos(fcb, rec, handle_nrec(h, NULL));
+    if (!(h->mode & MODE_SHARED))
+        return 0; /* only honoured for shared opens */
+    uint32_t rec = fcb_rr(fcb);
+    uint32_t count = (uint32_t)q->r[M_CH] + 1;
+    if (rec == 0xFFFFFF) { /* all-inclusive lock */
+        if (unlock) {
+            if (h->all_lock)
+                locks_released = 1;
+            h->all_lock = 0;
+            return 0;
+        }
+        for (int i = 0; i < NHANDLES; i++) {
+            struct handle *o = &handles[i];
+            if (o->used && o != h && same_file(o, h) && !same_owner(o, h) && (o->all_lock || o->nlocks))
+                return 8;
+        }
+        h->all_lock = 1;
+        return 0;
+    }
+    if (rec >= MAXREC)
+        return 6;
+    if (!(fcb[F_COMPAT] & 0x08)) /* not "logical": position the file */
+        fcb_set_pos(fcb, rec, handle_nrec(h, NULL));
+    uint64_t a = rec, b = (uint64_t)rec + count;
+    if (unlock) {
+        for (int k = 0; k < h->nlocks;) {
+            struct lock *l = &h->locks[k];
+            uint64_t ls = l->start, le = l->start + l->len;
+            if (l->bytes || le <= a || ls >= b) {
+                k++;
+                continue;
+            }
+            locks_released = 1;
+            if (ls < a && le > b) { /* split */
+                l->len = a - ls;
+                lock_add(h, b, le - b, 0);
+                k++;
+            } else if (ls < a) {
+                l->len = a - ls;
+                k++;
+            } else if (le > b) {
+                l->start = b;
+                l->len = le - b;
+                k++;
+            } else
+                h->locks[k] = h->locks[--h->nlocks];
+        }
+        return 0;
+    }
+    for (int i = 0; i < NHANDLES; i++) {
+        struct handle *o = &handles[i];
+        if (!o->used || o == h || !same_file(o, h) || same_owner(o, h))
+            continue;
+        if (o->all_lock)
+            return 8;
+        for (int k = 0; k < o->nlocks; k++)
+            if (!o->locks[k].bytes && o->locks[k].start < b && o->locks[k].start + o->locks[k].len > a)
+                return 8;
+    }
+    lock_add(h, a, count, 0);
+    return 0;
+}
+
+/* T46 lock / T47 unlock region: byte offset and length at the DMA address. */
+static int t_region(struct rq *q, int unlock)
+{
+    struct handle *h = fcb_handle(q->lk, q->s, q->fcb, q->drv, q->user);
+    if (!h)
+        return 0xFF;
+    uint64_t off = q->rec[0] | q->rec[1] << 8 | q->rec[2] << 16 | (uint64_t)q->rec[3] << 24;
+    uint64_t len = q->rec[4] | q->rec[5] << 8 | q->rec[6] << 16 | (uint64_t)q->rec[7] << 24;
+    if (unlock) {
+        for (int k = 0; k < h->nlocks; k++)
+            if (h->locks[k].bytes && h->locks[k].start == off && h->locks[k].len == len) {
+                h->locks[k] = h->locks[--h->nlocks];
+                locks_released = 1;
+                return 0;
+            }
+        return 0xFF;
+    }
+    for (int i = 0; i < NHANDLES; i++) {
+        struct handle *o = &handles[i];
+        if (!o->used || o == h || !same_file(o, h) || same_owner(o, h))
+            continue;
+        for (int k = 0; k < o->nlocks; k++)
+            if (o->locks[k].bytes && o->locks[k].start < off + len && o->locks[k].start + o->locks[k].len > off)
+                return 0xFF;
+    }
+    lock_add(h, off, len, 1);
+    return 0;
+}
+
+/* T48 set / T49 return the exact byte length (32 bits at the DMA address) */
+static int t_length(struct rq *q, int set)
+{
+    struct handle *h = fcb_handle(q->lk, q->s, q->fcb, q->drv, q->user);
+    if (!h)
+        return 0xFF;
+    if (set) {
+        uint32_t len = q->rec[0] | q->rec[1] << 8 | q->rec[2] << 16 | (uint32_t)q->rec[3] << 24;
+        if (!h->writable || ftruncate(h->fd, len))
+            return 0xFF;
+        clear_archive(h);
+        return 0;
+    }
+    struct stat st;
+    if (fstat(h->fd, &st))
+        return 0xFF;
+    uint32_t len = st.st_size > 0xFFFFFFFF ? 0xFFFFFFFF : (uint32_t)st.st_size;
+    memset(q->rec, 0, 128);
+    q->rec[0] = len & 0xFF;
+    q->rec[1] = (len >> 8) & 0xFF;
+    q->rec[2] = (len >> 16) & 0xFF;
+    q->rec[3] = (len >> 24) & 0xFF;
     return 0;
 }
 
@@ -1077,6 +1377,18 @@ static int t_function(struct rq *q)
     case 25: /* lock/unlock drive */
     case 26: /* flush/free buffers */
         return 0;
+    case 44:
+        return c_open(q);
+    case 45:
+        return c_make(q);
+    case 46:
+        return t_region(q, 0);
+    case 47:
+        return t_region(q, 1);
+    case 48:
+        return t_length(q, 1);
+    case 49:
+        return t_length(q, 0);
     default:
         return -1; /* not served */
     }
@@ -1140,8 +1452,9 @@ static int run_cfn(struct rq *q)
     case 36:
         return c_setrandom(q);
     case 42:
+        return c_lock(q, 0);
     case 43:
-        return c_lock(q);
+        return c_lock(q, 1);
     default:
         return -1;
     }
@@ -1156,7 +1469,28 @@ static void log_req(struct link *lk, const uint8_t *q, int tfn, int fn, int al, 
            q[M_USR] & 0x1F, al & 0xFF, extra ? extra : "");
 }
 
+
+static void fs_request1(struct link *lk, uint8_t *msg, int len, uint64_t now);
+
 void fs_request(struct link *lk, uint8_t *msg, int len, uint64_t now)
+{
+    locks_released = 0;
+    fs_request1(lk, msg, len, now);
+    while (locks_released && pending) {
+        locks_released = 0;
+        struct pend *p = pending;
+        pending = NULL;
+        while (p) {
+            struct pend *n = p->next;
+            logmsg(2, "link %d: retrying a waiting lock request", p->lk->id);
+            fs_request1(p->lk, p->msg, p->len, now);
+            free(p);
+            p = n;
+        }
+    }
+}
+
+static void fs_request1(struct link *lk, uint8_t *msg, int len, uint64_t now)
 {
     uint8_t r[LK_MAXMSG];
     memset(r, 0, sizeof(r));
@@ -1304,6 +1638,19 @@ void fs_request(struct link *lk, uint8_t *msg, int len, uint64_t now)
     }
 
     int al = run_cfn(&q);
+    if (fn == 42 && al == 8 && (msg[M_FCB + F_COMPAT] & 0x40)) {
+        struct pend *p = calloc(1, sizeof(*p)), **pp = &pending;
+        if (p) { /* suspend: answer when the lock can be had */
+            p->lk = lk;
+            p->len = len;
+            memcpy(p->msg, msg, (size_t)len);
+            while (*pp)
+                pp = &(*pp)->next;
+            *pp = p;
+            log_req(lk, msg, tfn, fn, al, " (waiting for the lock)");
+            return;
+        }
+    }
     if (al < 0) {
         log_req(lk, msg, tfn, fn, 0xFF, " (not served)");
         al = 0xFF;

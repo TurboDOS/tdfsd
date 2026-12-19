@@ -17,15 +17,24 @@ plan" document in the project. The wire protocol is in
 
 ## Status
 
-Phases 1 (link up) and 2 (core files) are done.
+Phases 1 (link up), 2 (core files) and 3 (sharing and locks) are done.
 
 * tdfsd serves the file functions NETREQ sends: open, close, make, delete,
   rename, search first/next, set attributes, sequential and random read and
   write (multi-record transfers included), file size, set random record, and
   T15 load file. It also answers the drive and clock T-functions a diskless
   slave sends (T9/T10 date and time from the Linux clock, T11, T19-T21,
-  T23-T26, T42). Record locks (C42/C43) succeed without locking until
-  phase 3.
+  T23-T26, T42).
+* Sharing (phase 3): open modes from f5/f6 and the compatibility flags
+  (exclusive, shared, read-only, permissive, mixed-mode) and the T44/T45
+  sharing vectors are enforced across slaves; a conflicting open returns
+  FF. Shared opens can lock records (C42/C43, all-inclusive lock with
+  record FFFFFF, "logical" flag) and byte regions (T46/T47); a write to a
+  record another process has locked returns 08. With the suspend flag
+  (T13 0x40) a lock request waits until the lock is free. T48/T49 set and
+  return the exact byte length. Delete, rename and set-attributes refuse a
+  file another process has open. T0 (process end) and a lost link release
+  that process's files and locks.
 * BOOTSER: a floppy boot loader that downloads `OSSLAVEQ.SYS` over COM2.
 * TurboDOS modules for a QEMU PC: `CKTSER` (circuit driver), `CONPC`
   (console on COM1), `NITPC` (init and 50 Hz tick), `MSTPC` (memory table
@@ -33,6 +42,8 @@ Phases 1 (link up) and 2 (core files) are done.
 * The slave boots to the `0A}` prompt in about a second and survives a
   tdfsd restart. DIR, TYPE, COPY, RENAME, DELETE, SET and SHOW work on tdfsd
   drives; a 600 KB COPY takes about 75 seconds (about 8 KB/s).
+* TASM and TLINK run in the slave on a tdfsd drive and build an
+  `OSSLAVEQ.SYS` identical to the `scripts/sysgen.sh` build (about 27 s).
 
 ### How drives map to Linux
 
@@ -58,6 +69,9 @@ Phases 1 (link up) and 2 (core files) are done.
 
 * DIR prints the year 2026 as `<6`: the 1986 DIR only expects 19xx dates.
 * Linux programs should not change a file while TurboDOS has it open.
+* Locks live in tdfsd's memory: a tdfsd restart drops them (open files
+  reopen by name, unlocked).
+* Up to 512 files open at once across all slaves.
 
 ## Layout
 
@@ -67,7 +81,7 @@ Phases 1 (link up) and 2 (core files) are done.
 | `boot/bootser.asm` | boot loader (NASM) |
 | `turbodos/` | TASM sources of the PC modules, `OSSLAVEQ.GEN` / `.PAR` |
 | `scripts/` | `build-boot.sh`, `sysgen.sh`, `run-qemu.sh` |
-| `tests/` | `test_link.py` (protocol), `test_fs.py` (file functions), `peer.py` (Python requester), `qemu_smoke.py` (boot and restart), `qemu_gate.py` (phase 2 commands in QEMU), `randtest.asm` (random-access test program) |
+| `tests/` | `test_link.py` (protocol), `test_fs.py` (file functions), `peer.py` (Python requester), `qemu_smoke.py` (boot and restart), `qemu_gate.py` (phase 2 commands in QEMU), `qemu_gate3.py` (build in the slave, two slaves and a lock), `randtest.asm` / `locktest.asm` (test programs, built with `build-cmd.sh`) |
 | `docs/link-protocol.md` | link protocol |
 
 ## Building
@@ -112,11 +126,17 @@ slower.
 make test                                        # protocol and file functions, no QEMU
 python3 tests/qemu_smoke.py build/tdosboot.img /srv/tdos/sys --restart
 python3 tests/qemu_gate.py /path/to/turbodos/cmds      # DIR, COPY ... in QEMU
+python3 tests/qemu_gate3.py /path/to/sysgen/tools      # TASM/TLINK in QEMU, two-slave locks
 ```
 
 `qemu_gate.py` needs the TurboDOS `.CMD` files (DIR, TYPE, COPY, RENAME,
 DELETE, SET, SHOW) and `nasm` for `RANDTEST.CMD`. It builds scratch drives,
 copies a 600 KB file both ways and compares every copy with the host file.
+
+`qemu_gate3.py` takes the same tool directory as `scripts/sysgen.sh`
+(TASM.CMD, TLINK.CMD and the serialized .O modules). It needs
+`build/OSSLAVEQ.SYS` from `sysgen.sh` to compare against, and boots two
+slaves at once.
 
 ```
 ```

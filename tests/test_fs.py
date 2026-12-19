@@ -64,6 +64,15 @@ def tfn(fn, dl=0, dh=0, user=0, fcd=0, extra=b""):
     return P.message(fcd=fcd, body=body)
 
 
+def tcall_msg(fn, f, rec=None, user=0, ch=0, bl=0, fcd=None, opr=1, pid=1):
+    """T-function with an FCB (T44-T49; codes from TDXFMT)."""
+    fcd = {44: 0x28, 45: 0x28, 46: 0x18, 47: 0x18, 48: 0x18, 49: 0x68}[fn] if fcd is None else fcd
+    body = bytearray([0, fn, ch, 0, 0, bl, 0, (user & 0x1F) | 0x20]) + f
+    if fcd & 0x10:
+        body += (rec or bytes(128)).ljust(128, b"\0")
+    return P.message(fcd=fcd, body=body, pid=pid, opr=opr)
+
+
 def reply_fcb(r):
     return bytearray(r[M_FCB:M_FCB + 37])
 
@@ -418,6 +427,162 @@ class FsTest(unittest.TestCase):
         self.assertEqual(r[M_AL], 0)
         r = self.p.request(tfn(31))
         self.assertEqual(r[M_AL], 0xFF)  # not served
+
+    # ---- phase 3: open modes, locks, T44-T49 -------------------------
+
+    def tcall(self, fn, f, **kw):
+        r = self.p.request(tcall_msg(fn, f, **kw))
+        return r[M_AL], reply_fcb(r), r
+
+    def test_exclusive_open_conflict(self):
+        self.host("excl.dat", bytes(256))
+        al, f1, _ = self.call(15, fcb("EXCL.DAT"), opr=1)
+        self.assertEqual(al, 0)
+        al, _, _ = self.call(15, fcb("EXCL.DAT"), opr=2)
+        self.assertEqual(al, 0xFF)  # exclusive by another process
+        al, f1b, _ = self.call(15, fcb("EXCL.DAT"), opr=1)
+        self.assertEqual(al, 0)  # same owner may reopen
+        self.call(16, f1b, opr=1)
+        self.call(16, f1, opr=1)
+        al, f2, _ = self.call(15, fcb("EXCL.DAT"), opr=2)
+        self.assertEqual(al, 0)
+        self.call(16, f2, opr=2)
+
+    def test_read_only_opens_share(self):
+        self.host("rdo.dat", bytes(256))
+        ro = fcb("RDO.DAT", attrs=(6,))  # f6: read-only mode
+        al, fa, _ = self.call(15, ro, opr=1)
+        self.assertEqual(al, 0)
+        al, fb, _ = self.call(15, fcb("RDO.DAT", attrs=(6,)), opr=2)
+        self.assertEqual(al, 0)
+        al, _, _ = self.call(15, fcb("RDO.DAT"), opr=3)  # exclusive refused
+        self.assertEqual(al, 0xFF)
+        fa[33:36] = b"\0\0\0"
+        al, _, _ = self.call(34, fa, rec=b"x" * 128, opr=1)
+        self.assertNotEqual(al, 0)  # no writes in read-only mode
+        fa[5] &= 0x7F
+        fb[5] &= 0x7F
+        self.call(16, fa, opr=1)
+        self.call(16, fb, opr=2)
+
+    def test_shared_record_locks(self):
+        self.host("shr.dat", bytes(128 * 8))
+        sh = lambda: fcb("SHR.DAT", attrs=(5,))  # f5: shared mode
+        al, fa, _ = self.call(15, sh(), opr=1)
+        self.assertEqual(al, 0)
+        al, fb, _ = self.call(15, sh(), opr=2)
+        self.assertEqual(al, 0)
+        fa[33:36] = b"\x02\0\0"
+        al, fa, _ = self.call(42, fa, ch=1, opr=1)  # lock records 2-3
+        self.assertEqual(al, 0)
+        fb[33:36] = b"\x03\0\0"
+        al, _, _ = self.call(42, fb, opr=2)
+        self.assertEqual(al, 8)  # locked by another
+        al, _, _ = self.call(34, fb, rec=b"B" * 128, opr=2)
+        self.assertEqual(al, 8)  # write blocked
+        fb[33:36] = b"\x05\0\0"
+        al, _, _ = self.call(34, fb, rec=b"B" * 128, opr=2)
+        self.assertEqual(al, 0)  # unlocked record is writable
+        fa[33:36] = b"\x02\0\0"
+        al, _, _ = self.call(34, fa, rec=b"A" * 128, opr=1)
+        self.assertEqual(al, 0)  # owner writes its own lock
+        al, _, _ = self.call(43, fa, opr=1)  # unlock record 2 only
+        self.assertEqual(al, 0)
+        fb[33:36] = b"\x02\0\0"
+        self.assertEqual(self.call(42, fb, opr=2)[0], 0)
+        fb[33:36] = b"\x03\0\0"
+        self.assertEqual(self.call(42, fb, opr=2)[0], 8)  # 3 still held
+        # all-inclusive lock waits for every other lock to go
+        fb[33:36] = b"\xff\xff\xff"
+        self.assertEqual(self.call(42, fb, opr=2)[0], 8)
+        fa[33:36] = b"\x03\0\0"
+        self.call(43, fa, opr=1)
+        fb[33:36] = b"\x02\0\0"
+        self.call(43, fb, opr=2)
+        fb[33:36] = b"\xff\xff\xff"
+        self.assertEqual(self.call(42, fb, opr=2)[0], 0)
+        fa[33:36] = b"\x06\0\0"
+        self.assertEqual(self.call(34, fa, rec=b"A" * 128, opr=1)[0], 8)
+        self.call(43, fb, opr=2)
+        self.assertEqual(self.call(34, fa, rec=b"A" * 128, opr=1)[0], 0)
+        fa[5] &= 0x7F
+        fb[5] &= 0x7F
+        self.call(16, fa, opr=1)
+        self.call(16, fb, opr=2)
+        with open(os.path.join(self.a, "shr.dat"), "rb") as f:
+            d = f.read()
+        self.assertEqual(d[256:384], b"A" * 128)
+        self.assertEqual(d[640:768], b"B" * 128)
+
+    def test_lock_suspend_and_t0_release(self):
+        self.host("sus.dat", bytes(128 * 4))
+        al, fa, _ = self.call(15, fcb("SUS.DAT", attrs=(5,)), opr=1)
+        al, fb, _ = self.call(15, fcb("SUS.DAT", attrs=(5,)), opr=2)
+        fa[33:36] = b"\x01\0\0"
+        self.assertEqual(self.call(42, fa, opr=1)[0], 0)
+        fb[33:36] = b"\x01\0\0"
+        fb[36] = 0x40  # COMPAT: suspend until the lock is free
+        self.p.send_msg(cfn(42, fb, opr=2))
+        self.assertIsNone(self.p.recv_msg(timeout=0.5))  # still waiting
+        # ending session 1 (T0) releases its files and locks
+        r = self.p.request(P.message(fcd=0, body=bytearray([0, 0, 0, 0, 0, 0, 0, 0x20]), opr=1))
+        self.assertEqual(r[M_AL], 0)
+        r = self.p.recv_msg(timeout=3)
+        self.assertEqual(r[0x08], 2)  # OPR of the waiting request
+        self.assertEqual(r[M_AL], 0)
+        # a new exclusive open by opr 3 fails while opr 2 has it shared
+        self.assertEqual(self.call(15, fcb("SUS.DAT"), opr=3)[0], 0xFF)
+        fb[5] &= 0x7F  # f5 on close would be a partial close
+        self.call(16, fb, opr=2)
+        self.assertEqual(self.call(15, fcb("SUS.DAT"), opr=3)[0], 0)
+
+    def test_delete_refused_while_open_by_other(self):
+        self.host("busy.dat", bytes(128))
+        al, fa, _ = self.call(15, fcb("BUSY.DAT"), opr=1)
+        self.assertEqual(self.call(19, fcb("BUSY.DAT"), opr=2)[0], 0xFF)
+        self.assertTrue(os.path.exists(os.path.join(self.a, "busy.dat")))
+        self.assertEqual(self.call(19, fcb("BUSY.DAT"), opr=1)[0], 0)  # own handle closed
+        self.assertFalse(os.path.exists(os.path.join(self.a, "busy.dat")))
+
+    def test_t44_t45_vectors_and_lengths(self):
+        self.host("t44.dat", bytes(300))
+        # AR|DW (0x01|0x40): read, deny writers
+        al, fa, _ = self.tcall(44, fcb("T44.DAT"), ch=0x41, bl=1, opr=1)
+        self.assertEqual(al, 0)
+        self.assertEqual(fa[32], 300 % 128)  # S1 into CR
+        al, fx, _ = self.tcall(44, fcb("T44.DAT"), ch=0x41, bl=0xFF, opr=2)
+        self.assertEqual(al, 0)  # read + deny write is compatible with itself
+        self.assertEqual(struct.unpack("<I", bytes(fx[32:36]))[0], 300)
+        al, _, _ = self.tcall(44, fcb("T44.DAT"), ch=0x04, opr=3)  # AC: write
+        self.assertEqual(al, 0xFF)  # writers denied
+        self.call(16, fa, opr=1)
+        self.call(16, fx, opr=2)
+        al, fc, _ = self.tcall(45, fcb("T45.DAT"), ch=0x05, opr=1)  # make, AR|AC shared
+        self.assertEqual(al, 0)
+        self.assertEqual(self.call(21, fc, rec=b"q" * 128, opr=1)[0], 0)
+        self.call(16, fc, opr=1)
+        self.assertEqual(os.path.getsize(os.path.join(self.a, "T45.DAT")), 128)
+
+    def test_t46_t49_regions_and_length(self):
+        self.host("reg.dat", bytes(1000))
+        al, fa, _ = self.call(15, fcb("REG.DAT", attrs=(5,)), opr=1)
+        al, fb, _ = self.call(15, fcb("REG.DAT", attrs=(5,)), opr=2)
+        region = struct.pack("<II", 100, 50)
+        self.assertEqual(self.tcall(46, fa, rec=region, opr=1)[0], 0)
+        self.assertEqual(self.tcall(46, fb, rec=struct.pack("<II", 140, 20), opr=2)[0], 0xFF)
+        self.assertEqual(self.tcall(46, fb, rec=struct.pack("<II", 150, 20), opr=2)[0], 0)
+        self.assertEqual(self.tcall(47, fa, rec=struct.pack("<II", 100, 49), opr=1)[0], 0xFF)
+        self.assertEqual(self.tcall(47, fa, rec=region, opr=1)[0], 0)
+        self.assertEqual(self.tcall(46, fb, rec=struct.pack("<II", 140, 5), opr=2)[0], 0)
+        al, _, r = self.tcall(49, fa, opr=1)
+        self.assertEqual(al, 0)
+        self.assertEqual(struct.unpack("<I", r[M_REC:M_REC + 4])[0], 1000)
+        self.assertEqual(self.tcall(48, fa, rec=struct.pack("<I", 777), opr=1)[0], 0)
+        self.assertEqual(os.path.getsize(os.path.join(self.a, "reg.dat")), 777)
+        fa[5] &= 0x7F
+        fb[5] &= 0x7F
+        self.call(16, fa, opr=1)
+        self.call(16, fb, opr=2)
 
 
 if __name__ == "__main__":
