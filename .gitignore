@@ -1,3 +1,4 @@
 tdfsd
 src/*.o
 build/
+__pycache__/

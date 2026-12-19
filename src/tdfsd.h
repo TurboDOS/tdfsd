@@ -28,7 +28,7 @@
 #define LK_HELLO_MS 1000
 #define LK_IDLE_MS 2000
 #define LK_MAXPINGS 3
-#define LK_TXQ 32
+#define LK_TXQ 160 /* a 128-record read is queued at once */
 
 /* ---- TurboDOS message layout (offsets without the 4 linkage bytes) ----- */
 
@@ -71,6 +71,7 @@ struct config {
     char suffix;          /* default download suffix */
     uint8_t sysdrive;     /* system drive reported to slaves (0 = A) */
     char drive[16][1024]; /* host directory per remote drive, "" = none */
+    int drive_ro[16];     /* drive served read-only */
 };
 
 extern struct config cfg;
@@ -141,6 +142,11 @@ void link_start(struct link *lk, uint64_t now);
 void msg_receive(struct link *lk, uint8_t *msg, int len, uint64_t now);
 void msg_link_reset(struct link *lk, const char *why);
 const char *fn_name(int tfn, int fn);
+void fcb_text(const uint8_t *fcb, char *out, size_t n);
+
+/* fs.c */
+void fs_request(struct link *lk, uint8_t *msg, int len, uint64_t now);
+void fs_link_reset(struct link *lk);
 
 /* tdfsd.c */
 uint64_t now_ms(void);

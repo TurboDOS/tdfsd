@@ -5,6 +5,8 @@ sysdir   = /srv/tdos/sys    # holds OSSLAVEQ.SYS for slave downloads
 suffix   = Q                # suffix answered to a suffix query
 sysdrive = A                # system drive reported to booting slaves
 
-# Remote drives (served from phase 2 on). P: is left for a local disk.
+# Remote drives. A: holds the TurboDOS commands. P: is left for a local disk.
+# Add " ro" at the end of a line to serve that drive read-only.
 drive A = /srv/tdos/A
 drive B = /srv/tdos/B
+#drive C = /srv/tdos/C ro

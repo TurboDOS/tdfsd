@@ -1,0 +1,1318 @@
+/*
+ * fs.c - serve TurboDOS file requests from Linux directories.
+ *
+ * Every request arrives as a NETREQ message: registers, user byte, the
+ * caller's FCB and (for writes) a 128-byte record.  The reply is built in
+ * place, the same way NETSVC does it: the message is copied, its FCB and
+ * record are updated, MSGFCD gets the reply bit, and MSGLEN is set from the
+ * reply bits 5 (FCB) and 6 (record).
+ *
+ * Host layout: remote drive X is a directory, user 0 is that directory and
+ * user n (1-31) is its subdirectory "n".  Host names that fit 8.3 are shown
+ * in upper case and matched without regard to case.  Attributes f1-f4, t2
+ * and t3 live in the user.turbodos.attr xattr (the emu2-cpm86 format); t1
+ * (read-only) is the host write permission.
+ *
+ * The directory is synthesized with 2K blocks and 16-bit block numbers, so
+ * EXM=0 and each directory entry is one 16K logical extent.  That keeps FCB
+ * extent arithmetic and directory listings consistent.
+ */
+#include "tdfsd.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/types.h>
+#include <sys/xattr.h>
+#include <time.h>
+#include <unistd.h>
+
+#define XATTR_NAME "user.turbodos.attr"
+#define A_F1 0x01 /* FIFO */
+#define A_T2 0x10 /* global */
+#define A_T3 0x20 /* archived */
+
+#define MAXREC 0x100000u /* 1,048,576 records = 128 MB */
+#define NHANDLES 128
+#define TOKEN0 'T'
+#define TOKEN1 'D'
+
+/* FCB field offsets (from the drive byte) */
+#define F_DR 0
+#define F_EX 12
+#define F_S1 13
+#define F_S2 14
+#define F_RC 15
+#define F_D0 16
+#define F_CR 32
+#define F_R0 33
+#define F_COMPAT 36
+
+/* ---- handles ----------------------------------------------------------- */
+
+struct handle {
+    int used;
+    uint16_t gen;
+    int fd;
+    int writable; /* host fd opened O_RDWR */
+    int ro_mode;  /* opened in read-only mode (f6) */
+    int drv, user;
+    int link;     /* owning link id */
+    uint8_t sess[5];
+    uint64_t lru;
+    char path[PATH_MAX];
+};
+
+static struct handle handles[NHANDLES];
+static uint16_t gen_counter;
+static uint64_t lru_clock;
+
+/* ---- sessions ---------------------------------------------------------- */
+
+struct dirent32 {
+    uint8_t e[32];
+};
+
+struct session {
+    struct session *next;
+    int link;
+    uint8_t key[5]; /* OID (2), OPR, LVL, and spare */
+    /* search state */
+    struct dirent32 *found;
+    int nfound, pos;
+    /* multi-record write: error reply held until the last message */
+    int wr_failed;
+    uint8_t wr_reply[LK_MAXMSG];
+};
+
+static struct session *sessions;
+
+static struct session *session_get(struct link *lk, const uint8_t *q, int create)
+{
+    uint8_t key[5] = {q[M_OID], q[M_OID + 1], q[M_OPR], q[M_LVL], 0};
+    for (struct session *s = sessions; s; s = s->next)
+        if (s->link == lk->id && !memcmp(s->key, key, 5))
+            return s;
+    if (!create)
+        return NULL;
+    struct session *s = calloc(1, sizeof(*s));
+    if (!s)
+        return NULL;
+    s->link = lk->id;
+    memcpy(s->key, key, 5);
+    s->next = sessions;
+    sessions = s;
+    return s;
+}
+
+static void handle_close(struct handle *h)
+{
+    if (!h->used)
+        return;
+    close(h->fd);
+    h->used = 0;
+}
+
+static void session_free(struct session *s)
+{
+    for (int i = 0; i < NHANDLES; i++)
+        if (handles[i].used && handles[i].link == s->link && !memcmp(handles[i].sess, s->key, 5))
+            handle_close(&handles[i]);
+    struct session **pp = &sessions;
+    while (*pp && *pp != s)
+        pp = &(*pp)->next;
+    if (*pp)
+        *pp = s->next;
+    free(s->found);
+    free(s);
+}
+
+void fs_link_reset(struct link *lk)
+{
+    struct session *s = sessions, *n;
+    for (; s; s = n) {
+        n = s->next;
+        if (s->link == lk->id)
+            session_free(s);
+    }
+    for (int i = 0; i < NHANDLES; i++)
+        if (handles[i].used && handles[i].link == lk->id)
+            handle_close(&handles[i]);
+}
+
+/* ---- names ------------------------------------------------------------- */
+
+static int valid_char(int c)
+{
+    return c > ' ' && c < 0x7F && !strchr(".?*:;,=<>[]|/\\\"", c);
+}
+
+/* Host name -> 11-byte FCB name.  Returns 0 if it doesn't fit 8.3. */
+static int host_to_11(const char *h, uint8_t out[11])
+{
+    memset(out, ' ', 11);
+    const char *dot = strrchr(h, '.');
+    size_t nl = dot ? (size_t)(dot - h) : strlen(h);
+    size_t tl = dot ? strlen(dot + 1) : 0;
+    if (nl == 0 || nl > 8 || tl > 3 || (dot && tl == 0))
+        return 0;
+    for (size_t i = 0; i < nl; i++) {
+        if (!valid_char((unsigned char)h[i]))
+            return 0;
+        out[i] = (uint8_t)toupper((unsigned char)h[i]);
+    }
+    for (size_t i = 0; i < tl; i++) {
+        if (!valid_char((unsigned char)dot[1 + i]))
+            return 0;
+        out[8 + i] = (uint8_t)toupper((unsigned char)dot[1 + i]);
+    }
+    return 1;
+}
+
+/* 11-byte FCB name (attribute bits stripped) -> host name, upper case.
+ * Returns 0 for an invalid name. */
+static int name11_to_host(const uint8_t *n, char *out)
+{
+    int k = 0, i;
+    for (i = 0; i < 8 && (n[i] & 0x7F) != ' '; i++) {
+        int c = toupper(n[i] & 0x7F);
+        if (!valid_char(c))
+            return 0;
+        out[k++] = (char)c;
+    }
+    if (i == 0)
+        return 0;
+    for (; i < 8; i++)
+        if ((n[i] & 0x7F) != ' ')
+            return 0;
+    int t = k;
+    out[k++] = '.';
+    for (i = 8; i < 11 && (n[i] & 0x7F) != ' '; i++) {
+        int c = toupper(n[i] & 0x7F);
+        if (!valid_char(c))
+            return 0;
+        out[k++] = (char)c;
+    }
+    for (; i < 11; i++)
+        if ((n[i] & 0x7F) != ' ')
+            return 0;
+    if (k == t + 1)
+        k = t; /* no type: no dot */
+    out[k] = 0;
+    return 1;
+}
+
+static int has_wild(const uint8_t *n)
+{
+    for (int i = 0; i < 11; i++)
+        if ((n[i] & 0x7F) == '?')
+            return 1;
+    return 0;
+}
+
+static int match11(const uint8_t *pat, const uint8_t *name)
+{
+    for (int i = 0; i < 11; i++) {
+        int p = toupper(pat[i] & 0x7F);
+        if (p != '?' && p != (name[i] & 0x7F))
+            return 0;
+    }
+    return 1;
+}
+
+static int user_dir(int drv, int user, char *out, size_t n)
+{
+    if (drv < 0 || drv > 15 || !cfg.drive[drv][0])
+        return -1;
+    if (user == 0)
+        snprintf(out, n, "%s", cfg.drive[drv]);
+    else
+        snprintf(out, n, "%s/%d", cfg.drive[drv], user);
+    return 0;
+}
+
+static unsigned attr_get(const char *path)
+{
+    uint8_t b = 0;
+    if (getxattr(path, XATTR_NAME, &b, 1) != 1)
+        return 0;
+    return b & 0x3F;
+}
+
+static int attr_set(const char *path, unsigned bits)
+{
+    uint8_t b = bits & 0x3F;
+    if (!b) {
+        if (removexattr(path, XATTR_NAME) && errno != ENODATA && errno != ENOTSUP)
+            return -1;
+        return 0;
+    }
+    return setxattr(path, XATTR_NAME, &b, 1, 0) ? -1 : 0;
+}
+
+static int host_ro(const struct stat *st)
+{
+    return !(st->st_mode & S_IWUSR);
+}
+
+/* Find the host file for an exact (no wildcard) name.  An exact upper-case
+ * host name wins over other case variants. */
+static int find_file(int drv, int user, const uint8_t *n11, char *path, size_t plen)
+{
+    char dir[PATH_MAX - 300], want[16];
+    if (user_dir(drv, user, dir, sizeof(dir)) || !name11_to_host(n11, want))
+        return -1;
+    snprintf(path, plen, "%s/%s", dir, want);
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISREG(st.st_mode))
+        return 0;
+    DIR *d = opendir(dir);
+    if (!d)
+        return -1;
+    struct dirent *e;
+    int found = -1;
+    while ((e = readdir(d))) {
+        if (strcasecmp(e->d_name, want))
+            continue;
+        snprintf(path, plen, "%s/%s", dir, e->d_name);
+        if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+            found = 0;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+/* As find_file, plus global files (t2) under user 0. *guser gets the user
+ * the file was found under. */
+static int find_open(int drv, int user, const uint8_t *n11, char *path, size_t plen, int *guser)
+{
+    *guser = user;
+    if (find_file(drv, user, n11, path, plen) == 0)
+        return 0;
+    if (user != 0 && find_file(drv, 0, n11, path, plen) == 0 && (attr_get(path) & A_T2)) {
+        *guser = 0;
+        return 0;
+    }
+    return -1;
+}
+
+/* ---- directory listing ------------------------------------------------- */
+
+struct fent {
+    uint8_t user;
+    uint8_t name[11];
+    uint32_t nrec;
+    uint8_t lastbytes;
+    unsigned attr;
+    int ro;
+};
+
+static int fent_cmp(const void *a, const void *b)
+{
+    const struct fent *x = a, *y = b;
+    if (x->user != y->user)
+        return x->user - y->user;
+    return memcmp(x->name, y->name, 11);
+}
+
+/* All 8.3 files of one user area; appends to *v. */
+static void list_user(int drv, int user, struct fent **v, int *n, int *cap)
+{
+    char dir[PATH_MAX];
+    if (user_dir(drv, user, dir, sizeof(dir)))
+        return;
+    DIR *d = opendir(dir);
+    if (!d)
+        return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        uint8_t n11[11];
+        if (!host_to_11(e->d_name, n11))
+            continue;
+        char p[PATH_MAX + 260];
+        snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
+        struct stat st;
+        if (stat(p, &st) || !S_ISREG(st.st_mode))
+            continue;
+        int dup = 0;
+        for (int i = 0; i < *n; i++)
+            if ((*v)[i].user == user && !memcmp((*v)[i].name, n11, 11))
+                dup = 1;
+        if (dup) {
+            logmsg(1, "%s: name clash with another case variant, hidden", p);
+            continue;
+        }
+        if (*n == *cap) {
+            *cap = *cap ? *cap * 2 : 64;
+            *v = realloc(*v, (size_t)*cap * sizeof(**v));
+        }
+        struct fent *f = &(*v)[(*n)++];
+        f->user = (uint8_t)user;
+        memcpy(f->name, n11, 11);
+        uint64_t recs = ((uint64_t)st.st_size + 127) / 128;
+        f->nrec = recs > MAXREC ? MAXREC : (uint32_t)recs;
+        f->lastbytes = (uint8_t)(st.st_size % 128);
+        f->attr = attr_get(p);
+        f->ro = host_ro(&st);
+    }
+    closedir(d);
+}
+
+static void name_attrs(uint8_t *n11, unsigned attr, int ro)
+{
+    static const uint8_t pos[6] = {0, 1, 2, 3, 9, 10}; /* f1-f4, t2, t3 */
+    for (int i = 0; i < 6; i++)
+        if (attr & (1u << i))
+            n11[pos[i]] |= 0x80;
+    if (ro)
+        n11[8] |= 0x80;
+}
+
+static unsigned attrs_from_name(const uint8_t *n11)
+{
+    static const uint8_t pos[6] = {0, 1, 2, 3, 9, 10};
+    unsigned a = 0;
+    for (int i = 0; i < 6; i++)
+        if (n11[pos[i]] & 0x80)
+            a |= 1u << i;
+    return a;
+}
+
+/* Directory entries of one file: one per 16K extent.  With 2K blocks and
+ * more than 255 blocks, a directory entry maps 8 blocks = 16K (EXM=0). */
+static int file_entries(const struct fent *f, struct dirent32 *out, uint16_t *blk)
+{
+    uint32_t nx = f->nrec ? (f->nrec + 127) / 128 : 1;
+    if (out) {
+        for (uint32_t x = 0; x < nx; x++) {
+            uint8_t *e = out[x].e;
+            memset(e, 0, 32);
+            e[0] = f->user;
+            memcpy(e + 1, f->name, 11);
+            name_attrs(e + 1, f->attr, f->ro);
+            e[F_EX] = x & 0x1F;
+            e[F_S2] = (uint8_t)(x >> 5);
+            uint32_t rc = f->nrec - x * 128;
+            if (f->nrec == 0)
+                rc = 0;
+            e[F_RC] = rc > 128 ? 128 : (uint8_t)rc;
+            if (x == nx - 1)
+                e[F_S1] = f->lastbytes;
+            for (int b = 0; b < (e[F_RC] + 15) / 16; b++) {
+                uint16_t n = (*blk)++;
+                if (*blk == 0)
+                    *blk = 16;
+                e[F_D0 + 2 * b] = n & 0xFF;
+                e[F_D0 + 2 * b + 1] = n >> 8;
+            }
+        }
+    }
+    return (int)nx;
+}
+
+/* The volume label TurboDOS keeps in directory entry 0 (first byte 0xE5,
+ * RC 0xFF, linear directory).  Its name is the host directory's name. */
+static void volume_label(int drv, uint8_t *e)
+{
+    memset(e, 0, 32);
+    e[0] = 0xE5;
+    memset(e + 1, ' ', 11);
+    const char *b = strrchr(cfg.drive[drv], '/');
+    b = b && b[1] ? b + 1 : cfg.drive[drv];
+    for (int i = 0; i < 11 && b[i]; i++)
+        e[1 + i] = (uint8_t)toupper((unsigned char)b[i]) & 0x7F;
+    e[F_RC] = 0xFF;
+}
+
+/* ---- FCB helpers -------------------------------------------------------- */
+
+static uint32_t fcb_rr(const uint8_t *fcb)
+{
+    return fcb[F_R0] | (fcb[F_R0 + 1] << 8) | ((uint32_t)fcb[F_R0 + 2] << 16);
+}
+
+static void fcb_set_rr(uint8_t *fcb, uint32_t r)
+{
+    fcb[F_R0] = r & 0xFF;
+    fcb[F_R0 + 1] = (r >> 8) & 0xFF;
+    fcb[F_R0 + 2] = (r >> 16) & 0xFF;
+}
+
+static uint32_t fcb_seqpos(const uint8_t *fcb)
+{
+    uint32_t ext = (uint32_t)(fcb[F_S2] & 0x3F) * 32 + (fcb[F_EX] & 0x1F);
+    return ext * 128 + fcb[F_CR];
+}
+
+static void fcb_set_pos(uint8_t *fcb, uint32_t rec, uint32_t nrec)
+{
+    uint32_t ext = rec / 128;
+    fcb[F_EX] = ext & 0x1F;
+    fcb[F_S2] = (uint8_t)(ext >> 5);
+    fcb[F_CR] = rec % 128;
+    int64_t rc = (int64_t)nrec - (int64_t)ext * 128;
+    fcb[F_RC] = rc <= 0 ? 0 : rc > 128 ? 128 : (uint8_t)rc;
+}
+
+/* ---- handles ------------------------------------------------------------ */
+
+static struct handle *token_handle(const uint8_t *fcb)
+{
+    if (fcb[F_D0] != TOKEN0 || fcb[F_D0 + 1] != TOKEN1)
+        return NULL;
+    int i = fcb[F_D0 + 2] | (fcb[F_D0 + 3] << 8);
+    uint16_t g = fcb[F_D0 + 4] | (fcb[F_D0 + 5] << 8);
+    if (i >= NHANDLES || !handles[i].used || handles[i].gen != g)
+        return NULL;
+    return &handles[i];
+}
+
+static void put_token(uint8_t *fcb, struct handle *h)
+{
+    int i = (int)(h - handles);
+    memset(fcb + F_D0, 0, 16);
+    fcb[F_D0] = TOKEN0;
+    fcb[F_D0 + 1] = TOKEN1;
+    fcb[F_D0 + 2] = i & 0xFF;
+    fcb[F_D0 + 3] = i >> 8;
+    fcb[F_D0 + 4] = h->gen & 0xFF;
+    fcb[F_D0 + 5] = h->gen >> 8;
+    fcb[F_D0 + 6] = (uint8_t)h->user;
+    fcb[F_D0 + 7] = (uint8_t)h->ro_mode;
+}
+
+static struct handle *handle_new(struct link *lk, struct session *s, const char *path, int drv, int user,
+                                 int ro_mode)
+{
+    struct handle *h = NULL;
+    for (int i = 0; i < NHANDLES && !h; i++)
+        if (!handles[i].used)
+            h = &handles[i];
+    if (!h) { /* evict the least recently used: its FCB will reopen by name */
+        h = &handles[0];
+        for (int i = 1; i < NHANDLES; i++)
+            if (handles[i].lru < h->lru)
+                h = &handles[i];
+        handle_close(h);
+    }
+    int writable = 1;
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0 && (errno == EACCES || errno == EROFS || errno == EPERM)) {
+        writable = 0;
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+    }
+    if (fd < 0)
+        return NULL;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && host_ro(&st))
+        writable = 0; /* t1, even for root */
+    memset(h, 0, sizeof(*h));
+    h->used = 1;
+    h->gen = ++gen_counter;
+    h->fd = fd;
+    h->writable = writable && !cfg.drive_ro[drv];
+    h->ro_mode = ro_mode;
+    h->drv = drv;
+    h->user = user;
+    h->link = lk->id;
+    if (s)
+        memcpy(h->sess, s->key, 5);
+    h->lru = ++lru_clock;
+    snprintf(h->path, sizeof(h->path), "%s", path);
+    return h;
+}
+
+/* The handle for an open FCB: its token, or a reopen by name when the
+ * token is stale (server restart, eviction). */
+static struct handle *fcb_handle(struct link *lk, struct session *s, uint8_t *fcb, int drv, int user)
+{
+    struct handle *h = token_handle(fcb);
+    if (h && h->drv == drv) {
+        h->lru = ++lru_clock;
+        return h;
+    }
+    char path[PATH_MAX];
+    int guser;
+    if (find_open(drv, user, fcb + 1, path, sizeof(path), &guser))
+        return NULL;
+    int ro_mode = fcb[F_D0] == TOKEN0 && fcb[F_D0 + 1] == TOKEN1 ? fcb[F_D0 + 7] : 0;
+    h = handle_new(lk, s, path, drv, guser, ro_mode);
+    if (h) {
+        put_token(fcb, h);
+        logmsg(2, "reopened %s by name", path);
+    }
+    return h;
+}
+
+static uint32_t handle_nrec(struct handle *h, uint8_t *lastbytes)
+{
+    struct stat st;
+    if (fstat(h->fd, &st))
+        return 0;
+    if (lastbytes)
+        *lastbytes = (uint8_t)(st.st_size % 128);
+    uint64_t r = ((uint64_t)st.st_size + 127) / 128;
+    return r > MAXREC ? MAXREC : (uint32_t)r;
+}
+
+static int rec_read(struct handle *h, uint32_t rec, uint8_t *buf)
+{
+    ssize_t n = pread(h->fd, buf, 128, (off_t)rec * 128);
+    if (n <= 0)
+        return 1;
+    if (n < 128)
+        memset(buf + n, 0x1A, 128 - (size_t)n);
+    return 0;
+}
+
+static void clear_archive(struct handle *h)
+{
+    unsigned a = attr_get(h->path);
+    if (a & A_T3)
+        attr_set(h->path, a & ~A_T3);
+}
+
+static int rec_write(struct handle *h, uint32_t rec, const uint8_t *buf)
+{
+    if (!h->writable || h->ro_mode)
+        return 2;
+    if (pwrite(h->fd, buf, 128, (off_t)rec * 128) != 128) {
+        logmsg(0, "%s: write failed: %s", h->path, strerror(errno));
+        return 2;
+    }
+    clear_archive(h);
+    return 0;
+}
+
+/* ---- request context ------------------------------------------------------ */
+
+struct rq {
+    struct link *lk;
+    struct session *s;
+    uint8_t *r;   /* reply being built (a copy of the request) */
+    uint8_t *fcb; /* r + M_FCB */
+    uint8_t *rec; /* record area of r */
+    int drv;      /* remote drive of the FCB, -1 if none */
+    int user;
+    int fn;
+};
+
+static int drive_ok(int drv)
+{
+    return drv >= 0 && drv < 16 && cfg.drive[drv][0];
+}
+
+/* Open mode from the interface attributes f5/f6 and the COMPAT byte:
+ * returns 1 for read-only mode. */
+static int open_ro_mode(const uint8_t *fcb)
+{
+    int f5 = (fcb[5] & 0x80) != 0, f6 = (fcb[6] & 0x80) != 0;
+    int perm = (fcb[F_COMPAT] & 0x80) != 0;
+    if (f6 && !f5)
+        return 1;
+    if (f6 && f5)
+        return !perm;
+    return 0;
+}
+
+static int c_open(struct rq *q)
+{
+    uint8_t *fcb = q->fcb;
+    char path[PATH_MAX];
+    int guser;
+    if (!drive_ok(q->drv) || has_wild(fcb + 1))
+        return 0xFF;
+    if (find_open(q->drv, q->user, fcb + 1, path, sizeof(path), &guser))
+        return 0xFF;
+    struct handle *old = token_handle(fcb);
+    if (old && !strcmp(old->path, path))
+        handle_close(old);
+    struct handle *h = handle_new(q->lk, q->s, path, q->drv, guser, open_ro_mode(fcb));
+    if (!h)
+        return 0xFF;
+    uint8_t last = 0;
+    uint32_t nrec = handle_nrec(h, &last);
+    uint32_t ext = (uint32_t)(fcb[F_S2] & 0x3F) * 32 + (fcb[F_EX] & 0x1F);
+    if (q->fn == 15)
+        ext = fcb[F_EX] & 0x1F; /* C15 zeroes S2 */
+    if (ext > 0 && ext * 128 >= nrec) {
+        handle_close(h);
+        return 0xFF;
+    }
+    int want_bytes = fcb[F_CR] == 0xFF;
+    /* names come back with their directory attributes, interface bits kept */
+    for (int i = 1; i <= 11; i++)
+        fcb[i] = (uint8_t)toupper(fcb[i] & 0x7F) | ((i >= 5 && i <= 8) ? (fcb[i] & 0x80) : 0);
+    struct stat st;
+    stat(path, &st);
+    name_attrs(fcb + 1, attr_get(path), host_ro(&st));
+    fcb[F_S1] = 0;
+    uint8_t cr = fcb[F_CR];
+    fcb_set_pos(fcb, ext * 128, nrec);
+    fcb[F_CR] = want_bytes ? last : cr;
+    put_token(fcb, h);
+    return 0;
+}
+
+static int c_make(struct rq *q)
+{
+    uint8_t *fcb = q->fcb;
+    char dir[PATH_MAX], name[16], path[PATH_MAX + 20];
+    if (!drive_ok(q->drv) || cfg.drive_ro[q->drv] || has_wild(fcb + 1))
+        return 0xFF;
+    if (!name11_to_host(fcb + 1, name) || user_dir(q->drv, q->user, dir, sizeof(dir)))
+        return 0xFF;
+    char tmp[PATH_MAX];
+    if (find_file(q->drv, q->user, fcb + 1, tmp, sizeof(tmp)) == 0)
+        return 0xFF; /* exists */
+    if (q->user)
+        mkdir(dir, 0777);
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if (fd < 0) {
+        logmsg(0, "%s: create failed: %s", path, strerror(errno));
+        return 0xFF;
+    }
+    close(fd);
+    struct handle *h = handle_new(q->lk, q->s, path, q->drv, q->user, 0);
+    if (!h)
+        return 0xFF;
+    for (int i = 1; i <= 11; i++)
+        fcb[i] = (uint8_t)toupper(fcb[i] & 0x7F) | ((i >= 5 && i <= 8) ? (fcb[i] & 0x80) : 0);
+    uint32_t ext = (uint32_t)(fcb[F_S2] & 0x3F) * 32 + (fcb[F_EX] & 0x1F);
+    uint8_t cr = fcb[F_CR];
+    fcb[F_S1] = 0;
+    fcb_set_pos(fcb, ext * 128, 0);
+    fcb[F_CR] = cr;
+    put_token(fcb, h);
+    return 0;
+}
+
+static int c_close(struct rq *q)
+{
+    uint8_t *fcb = q->fcb;
+    struct handle *h = token_handle(fcb);
+    if (h) {
+        if (!(fcb[5] & 0x80)) /* f5 = partial close: stay open */
+            handle_close(h);
+        return 0;
+    }
+    char path[PATH_MAX];
+    int guser;
+    if (drive_ok(q->drv) && !has_wild(fcb + 1) && find_open(q->drv, q->user, fcb + 1, path, sizeof(path), &guser) == 0)
+        return 0;
+    return 0xFF;
+}
+
+static void close_path(const char *path)
+{
+    for (int i = 0; i < NHANDLES; i++)
+        if (handles[i].used && !strcmp(handles[i].path, path))
+            handle_close(&handles[i]);
+}
+
+static int c_delete(struct rq *q)
+{
+    uint8_t *fcb = q->fcb;
+    if (!drive_ok(q->drv) || cfg.drive_ro[q->drv])
+        return 0xFF;
+    if (fcb[5] & 0x80)
+        return 0; /* f5: XFCB-only delete, a no-op */
+    struct fent *v = NULL;
+    int n = 0, cap = 0, done = 0;
+    list_user(q->drv, q->user, &v, &n, &cap);
+    char dir[PATH_MAX];
+    user_dir(q->drv, q->user, dir, sizeof(dir));
+    for (int i = 0; i < n; i++) {
+        if (!match11(fcb + 1, v[i].name) || v[i].ro || (v[i].attr & A_F1))
+            continue;
+        char path[PATH_MAX];
+        if (find_file(q->drv, q->user, v[i].name, path, sizeof(path)))
+            continue;
+        close_path(path);
+        if (unlink(path) == 0) {
+            done++;
+            logmsg(2, "deleted %s", path);
+        } else
+            logmsg(0, "%s: delete failed: %s", path, strerror(errno));
+    }
+    free(v);
+    return done ? 0 : 0xFF;
+}
+
+static int c_rename(struct rq *q)
+{
+    uint8_t *fcb = q->fcb;
+    char from[PATH_MAX], to[PATH_MAX + 20], dir[PATH_MAX], name[16], tmp[PATH_MAX];
+    if (!drive_ok(q->drv) || cfg.drive_ro[q->drv] || has_wild(fcb + 1) || has_wild(fcb + 17))
+        return 0xFF;
+    if (find_file(q->drv, q->user, fcb + 1, from, sizeof(from)))
+        return 0xFF;
+    if (!name11_to_host(fcb + 17, name) || user_dir(q->drv, q->user, dir, sizeof(dir)))
+        return 0xFF;
+    struct stat st;
+    if (stat(from, &st) || host_ro(&st))
+        return 0xFF;
+    if (find_file(q->drv, q->user, fcb + 17, tmp, sizeof(tmp)) == 0 && strcmp(tmp, from))
+        return 0xFF; /* new name exists */
+    snprintf(to, sizeof(to), "%s/%s", dir, name);
+    close_path(from);
+    if (rename(from, to)) {
+        logmsg(0, "rename %s -> %s failed: %s", from, to, strerror(errno));
+        return 0xFF;
+    }
+    unsigned a = attr_get(to);
+    if (a & A_T3)
+        attr_set(to, a & ~A_T3);
+    return 0;
+}
+
+static int c_setattr(struct rq *q)
+{
+    uint8_t *fcb = q->fcb;
+    char path[PATH_MAX];
+    if (!drive_ok(q->drv) || cfg.drive_ro[q->drv] || has_wild(fcb + 1))
+        return 0xFF;
+    if (find_file(q->drv, q->user, fcb + 1, path, sizeof(path)))
+        return 0xFF;
+    close_path(path);
+    struct stat st;
+    if (stat(path, &st))
+        return 0xFF;
+    if (attr_set(path, attrs_from_name(fcb + 1)))
+        logmsg(0, "%s: cannot store attributes: %s", path, strerror(errno));
+    mode_t m = st.st_mode & 07777;
+    if (fcb[9] & 0x80)
+        m &= ~(mode_t)0222;
+    else
+        m |= S_IWUSR | ((m & S_IRGRP) ? S_IWGRP : 0);
+    if (m != (st.st_mode & 07777))
+        chmod(path, m);
+    if (fcb[6] & 0x80) { /* f6: set the last record byte count */
+        unsigned cnt = fcb[F_CR];
+        off_t size = st.st_size;
+        if (size > 0 && cnt > 0 && cnt < 128) {
+            off_t full = ((size + 127) / 128) * 128;
+            if (truncate(path, full - 128 + cnt))
+                logmsg(0, "%s: truncate failed: %s", path, strerror(errno));
+        }
+    }
+    return 0;
+}
+
+static int c_filesize(struct rq *q)
+{
+    char path[PATH_MAX];
+    int guser;
+    if (!drive_ok(q->drv) || has_wild(q->fcb + 1))
+        return 0xFF;
+    if (find_open(q->drv, q->user, q->fcb + 1, path, sizeof(path), &guser))
+        return 0xFF;
+    struct stat st;
+    if (stat(path, &st))
+        return 0xFF;
+    uint64_t r = ((uint64_t)st.st_size + 127) / 128;
+    fcb_set_rr(q->fcb, r > MAXREC ? MAXREC : (uint32_t)r);
+    return 0;
+}
+
+static int c_setrandom(struct rq *q)
+{
+    fcb_set_rr(q->fcb, fcb_seqpos(q->fcb));
+    return 0;
+}
+
+static int c_readseq(struct rq *q)
+{
+    uint8_t *fcb = q->fcb;
+    if (!drive_ok(q->drv))
+        return 0xFF;
+    if (fcb[F_CR] > 128)
+        return 0x80;
+    struct handle *h = fcb_handle(q->lk, q->s, fcb, q->drv, q->user);
+    if (!h)
+        return 0xFF;
+    uint32_t nrec = handle_nrec(h, NULL);
+    uint32_t rec = fcb_seqpos(fcb);
+    if (rec >= nrec || rec >= MAXREC) {
+        fcb_set_pos(fcb, rec, nrec);
+        return 1;
+    }
+    if (rec_read(h, rec, q->rec))
+        return 1;
+    fcb_set_pos(fcb, rec + 1, nrec);
+    return 0;
+}
+
+static int c_writeseq(struct rq *q)
+{
+    uint8_t *fcb = q->fcb;
+    if (!drive_ok(q->drv))
+        return 0xFF;
+    if (fcb[F_CR] > 128)
+        return 0x80;
+    struct handle *h = fcb_handle(q->lk, q->s, fcb, q->drv, q->user);
+    if (!h)
+        return 0xFF;
+    uint32_t rec = fcb_seqpos(fcb);
+    if (rec >= MAXREC)
+        return 1;
+    int rc = rec_write(h, rec, q->rec);
+    if (rc)
+        return rc;
+    fcb_set_pos(fcb, rec + 1, handle_nrec(h, NULL));
+    return 0;
+}
+
+static int c_readrand(struct rq *q)
+{
+    uint8_t *fcb = q->fcb;
+    if (!drive_ok(q->drv))
+        return 0xFF;
+    uint32_t rec = fcb_rr(fcb);
+    if (rec >= MAXREC)
+        return 6;
+    struct handle *h = fcb_handle(q->lk, q->s, fcb, q->drv, q->user);
+    if (!h)
+        return 0xFF;
+    uint32_t nrec = handle_nrec(h, NULL);
+    if (rec >= nrec) {
+        /* unwritten extent if the record's extent is past the last one */
+        uint32_t lastext = nrec ? (nrec - 1) / 128 : 0;
+        int r = (rec / 128 > lastext) ? 4 : 1;
+        fcb_set_pos(fcb, rec, nrec);
+        return r;
+    }
+    if (rec_read(h, rec, q->rec))
+        return 1;
+    fcb_set_pos(fcb, rec, nrec);
+    return 0;
+}
+
+static int c_writerand(struct rq *q)
+{
+    uint8_t *fcb = q->fcb;
+    if (!drive_ok(q->drv))
+        return 0xFF;
+    uint32_t rec = fcb_rr(fcb);
+    if (rec >= MAXREC)
+        return 6;
+    struct handle *h = fcb_handle(q->lk, q->s, fcb, q->drv, q->user);
+    if (!h)
+        return 0xFF;
+    int rc = rec_write(h, rec, q->rec);
+    if (rc)
+        return rc;
+    fcb_set_pos(fcb, rec, handle_nrec(h, NULL));
+    return 0;
+}
+
+static int c_lock(struct rq *q)
+{
+    /* Phase 3 adds real record locks.  Position as C33 would, then succeed. */
+    uint8_t *fcb = q->fcb;
+    uint32_t rec = fcb_rr(fcb);
+    if (rec == 0xFFFFFF || (fcb[F_COMPAT] & 0x08))
+        return 0;
+    if (rec >= MAXREC)
+        return 6;
+    struct handle *h = fcb_handle(q->lk, q->s, fcb, q->drv, q->user);
+    if (!h)
+        return 0xFF;
+    fcb_set_pos(fcb, rec, handle_nrec(h, NULL));
+    return 0;
+}
+
+/* Search for First: collect every matching directory entry now. */
+static int c_search(struct rq *q, int first)
+{
+    struct session *s = q->s;
+    uint8_t *fcb = q->fcb;
+    if (first) {
+        free(s->found);
+        s->found = NULL;
+        s->nfound = s->pos = 0;
+        int all = fcb[F_DR] == '?';
+        int drv = all ? fcb[F_RC] & 0x0F : q->drv;
+        if (!drive_ok(drv))
+            return 0xFF;
+        struct fent *v = NULL;
+        int n = 0, cap = 0;
+        if (all) {
+            for (int u = 0; u < 32; u++)
+                list_user(drv, u, &v, &n, &cap);
+        } else
+            list_user(drv, q->user, &v, &n, &cap);
+        if (n)
+            qsort(v, (size_t)n, sizeof(*v), fent_cmp);
+        int total = 0;
+        for (int i = 0; i < n; i++)
+            total += file_entries(&v[i], NULL, NULL);
+        struct dirent32 *ents = calloc((size_t)total + 2, sizeof(*ents));
+        struct dirent32 *tmp = calloc(8193, sizeof(*tmp));
+        uint16_t blk = 16; /* after the directory blocks */
+        int k = 0;
+        if (all) /* drive '?': entry 0 is the volume label */
+            volume_label(drv, ents[k++].e);
+        for (int i = 0; i < n; i++) {
+            if (!all && !match11(fcb + 1, v[i].name))
+                continue;
+            int nx = file_entries(&v[i], NULL, NULL);
+            struct dirent32 *e = nx <= 8192 ? tmp : calloc((size_t)nx, sizeof(*e));
+            file_entries(&v[i], e, &blk);
+            for (int x = 0; x < nx; x++) {
+                if (!all) {
+                    if (fcb[F_EX] != '?' && (e[x].e[F_EX] != (fcb[F_EX] & 0x1F)))
+                        continue;
+                    if (fcb[F_EX] != '?' && fcb[F_S2] != '?' && e[x].e[F_S2] != (fcb[F_S2] & 0x3F))
+                        continue;
+                }
+                ents[k++] = e[x];
+            }
+            if (e != tmp)
+                free(e);
+        }
+        free(tmp);
+        free(v);
+        s->found = ents;
+        s->nfound = k;
+    }
+    if (s->pos >= s->nfound)
+        return 0xFF;
+    int idx = s->pos++;
+    int slot = idx & 3;
+    memset(q->rec, 0xE5, 128);
+    memcpy(q->rec + slot * 32, s->found[idx].e, 32);
+    return slot;
+}
+
+/* ---- T-functions --------------------------------------------------------- */
+
+static void blocks_info(int drv, uint16_t *total, uint16_t *freeb)
+{
+    struct statvfs sv;
+    uint64_t t = 65535, f = 65535;
+    if (drive_ok(drv) && statvfs(cfg.drive[drv], &sv) == 0) {
+        t = (uint64_t)sv.f_blocks * sv.f_frsize / 2048;
+        f = (uint64_t)sv.f_bavail * sv.f_frsize / 2048;
+    }
+    if (t > 65535)
+        t = 65535;
+    if (t < 256) /* keep 16-bit block numbers, so EXM stays 0 */
+        t = 256;
+    if (f > t)
+        f = t;
+    if (f > 65534) /* DIR reads 0xFFFF free blocks as "DISK READ ONLY" */
+        f = 65534;
+    if (cfg.drive_ro[drv & 15])
+        f = 0;
+    *total = (uint16_t)t;
+    *freeb = (uint16_t)f;
+}
+
+static void put_word(uint8_t *p, unsigned v)
+{
+    p[0] = v & 0xFF;
+    p[1] = (v >> 8) & 0xFF;
+}
+
+/* Returns AL; may set other registers in the reply. */
+static int t_function(struct rq *q)
+{
+    uint8_t *r = q->r;
+    int dl = r[M_DL];
+    uint16_t total, freeb;
+    switch (q->fn) {
+    case 9: /* set date/time: the Linux clock is not changed */
+        return 0;
+    case 10: {
+        time_t now = time(NULL);
+        struct tm tm;
+        localtime_r(&now, &tm);
+        /* days since 31 Dec 1947 */
+        struct tm base = {.tm_year = 47, .tm_mon = 11, .tm_mday = 31, .tm_hour = 12};
+        struct tm day = {.tm_year = tm.tm_year, .tm_mon = tm.tm_mon, .tm_mday = tm.tm_mday, .tm_hour = 12};
+        long days = (long)((timegm(&day) - timegm(&base)) / 86400);
+        put_word(r + M_BL, (unsigned)days);
+        r[M_DH] = (uint8_t)tm.tm_hour;
+        r[M_DL] = (uint8_t)tm.tm_min;
+        r[M_CH] = (uint8_t)tm.tm_sec;
+        r[M_CL] = (uint8_t)(now_ms() / 20);
+        return 0;
+    }
+    case 11: /* rebuild disk map */
+    case 42: /* reorganize directory */
+        return drive_ok(dl) ? 0 : 0xFF;
+    case 19:
+        blocks_info(dl, &total, &freeb);
+        r[M_CL] = 8; /* directory blocks */
+        put_word(r + M_DL, freeb);
+        put_word(r + M_BL, total);
+        return 4 | 0x80; /* 2K blocks, fixed disk */
+    case 20:
+        blocks_info(dl, &total, &freeb);
+        put_word(r + M_CL, 0);
+        put_word(r + M_DL, total / 8 ? total / 8 : 1); /* 16K tracks */
+        put_word(r + M_BL, 32);                        /* 32 x 512-byte sectors */
+        return 2;
+    case 21:
+        r[M_BL] = drive_ok(dl) ? 0xFF : 0;
+        r[M_BH] = drive_ok(dl) && cfg.drive_ro[dl] ? 0xFF : 0;
+        return r[M_DH] == 0xFF ? 0 : (drive_ok(dl) ? 0 : 0xFF);
+    case 23: /* set buffer parameters */
+        return 0;
+    case 24:
+        r[M_BH] = 8;
+        r[M_BL] = 2;
+        return 0;
+    case 25: /* lock/unlock drive */
+    case 26: /* flush/free buffers */
+        return 0;
+    default:
+        return -1; /* not served */
+    }
+}
+
+/* ---- dispatch ------------------------------------------------------------- */
+
+static void set_len(uint8_t *r)
+{
+    int n = 0x13;
+    if (r[M_FCD] & FCD_RPFCB)
+        n += 0x25;
+    if (r[M_FCD] & FCD_RPREC)
+        n += 0x80;
+    r[M_LEN] = (uint8_t)n;
+}
+
+static void send_reply(struct link *lk, uint8_t *r, uint64_t now)
+{
+    set_len(r);
+    uint8_t out[LK_MAXMSG];
+    memcpy(out, r, r[M_LEN]);
+    out[M_DID] = r[M_SID];
+    out[M_DID + 1] = r[M_SID + 1];
+    out[M_SID] = r[M_DID];
+    out[M_SID + 1] = r[M_DID + 1];
+    out[M_FCD] = r[M_FCD] | FCD_REPLY;
+    link_send_msg(lk, out, out[M_LEN], now);
+}
+
+static int run_cfn(struct rq *q)
+{
+    switch (q->fn) {
+    case 15:
+        return c_open(q);
+    case 16:
+        return c_close(q);
+    case 17:
+        return c_search(q, 1);
+    case 18:
+        return c_search(q, 0);
+    case 19:
+        return c_delete(q);
+    case 20:
+        return c_readseq(q);
+    case 21:
+        return c_writeseq(q);
+    case 22:
+        return c_make(q);
+    case 23:
+        return c_rename(q);
+    case 30:
+        return c_setattr(q);
+    case 33:
+        return c_readrand(q);
+    case 34:
+    case 40:
+        return c_writerand(q);
+    case 35:
+        return c_filesize(q);
+    case 36:
+        return c_setrandom(q);
+    case 42:
+    case 43:
+        return c_lock(q);
+    default:
+        return -1;
+    }
+}
+
+static void log_req(struct link *lk, const uint8_t *q, int tfn, int fn, int al, const char *extra)
+{
+    char what[32] = "";
+    if (q[M_FCD] & FCD_RQFCB)
+        fcb_text(q + M_FCB, what, sizeof(what));
+    logmsg(1, "link %d: %c%d %s %s user %d -> %02X%s", lk->id, tfn ? 'T' : 'C', fn, fn_name(tfn, fn), what,
+           q[M_USR] & 0x1F, al & 0xFF, extra ? extra : "");
+}
+
+void fs_request(struct link *lk, uint8_t *msg, int len, uint64_t now)
+{
+    uint8_t r[LK_MAXMSG];
+    memset(r, 0, sizeof(r));
+    memcpy(r, msg, (size_t)len);
+    int tfn = (msg[M_USR] & 0x20) != 0;
+    int fn = msg[M_CL];
+    struct rq q = {.lk = lk, .r = r, .fcb = r + M_FCB, .fn = fn, .user = msg[M_USR] & 0x1F, .drv = -1};
+    q.rec = (r[M_FCD] & (FCD_RQFCB | FCD_RPFCB)) ? r + M_REC : r + M_FCB;
+    if (r[M_FCD] & FCD_RQFCB) {
+        int d = r[M_FCB];
+        q.drv = d == '?' ? (r[M_FCB + F_RC] & 0x0F) : d - 1;
+    }
+    r[M_FCD] &= ~FCD_REPLY;
+
+    /* T0: end of the session (pid 0xFF = the requester restarted) */
+    if (tfn && fn == 0) {
+        if (msg[M_PID] == 0xFF) {
+            struct session *s = sessions, *n;
+            for (; s; s = n) {
+                n = s->next;
+                if (s->link == lk->id)
+                    session_free(s);
+            }
+        } else {
+            struct session *s = session_get(lk, msg, 0);
+            if (s)
+                session_free(s);
+        }
+        r[M_AL] = 0;
+        log_req(lk, msg, tfn, fn, 0, NULL);
+        send_reply(lk, r, now);
+        return;
+    }
+
+    q.s = session_get(lk, msg, 1);
+    if (!q.s) {
+        r[M_AL] = 0xFF;
+        send_reply(lk, r, now);
+        return;
+    }
+    struct session *s = q.s;
+
+    if (tfn) {
+        if (fn == 15) { /* load file: stream every record, then a final reply */
+            r[M_FCB + F_EX] = 0;
+            q.fn = 15;
+            int al = c_open(&q);
+            int nrec = 0;
+            if (al == 0) {
+                r[M_FCB + F_CR] = 0;
+                q.fn = 20;
+                while ((al = c_readseq(&q)) == 0) {
+                    uint8_t save = r[M_FCD];
+                    r[M_FCD] = save | FCD_CONT | FCD_RPREC | FCD_RPFCB;
+                    send_reply(lk, r, now);
+                    r[M_FCD] = save;
+                    nrec++;
+                }
+                q.fn = 16;
+                c_close(&q);
+                al = al == 1 ? 0 : 0xFF;
+            }
+            r[M_AL] = (uint8_t)al;
+            r[M_FCD] &= ~(FCD_RPREC | FCD_CONT);
+            char extra[32];
+            snprintf(extra, sizeof(extra), " (%d records)", nrec);
+            log_req(lk, msg, tfn, fn, al, extra);
+            send_reply(lk, r, now);
+            return;
+        }
+        int al = t_function(&q);
+        if (al < 0) {
+            log_req(lk, msg, tfn, fn, 0xFF, " (not served)");
+            r[M_AL] = 0xFF;
+        } else {
+            r[M_AL] = (uint8_t)al;
+            log_req(lk, msg, tfn, fn, al, NULL);
+        }
+        send_reply(lk, r, now);
+        return;
+    }
+
+    /* multi-record writes: continuation requests get no reply */
+    if (fn == 21 || fn == 34 || fn == 40) {
+        int cont = (msg[M_FCD] & FCD_CONT) != 0;
+        if (s->wr_failed) {
+            if (!cont) {
+                s->wr_failed = 0;
+                send_reply(lk, s->wr_reply, now);
+            }
+            return;
+        }
+        int al = run_cfn(&q);
+        r[M_AL] = (uint8_t)al;
+        r[M_BL] = (uint8_t)al;
+        r[M_BH] = 0;
+        if (verbose >= 2 || al)
+            log_req(lk, msg, tfn, fn, al, cont ? " (more)" : NULL);
+        if (cont) {
+            if (al) {
+                s->wr_failed = 1;
+                r[M_FCD] &= ~FCD_CONT;
+                memcpy(s->wr_reply, r, sizeof(r));
+            }
+            return;
+        }
+        r[M_FCD] &= ~FCD_CONT;
+        send_reply(lk, r, now);
+        return;
+    }
+
+    /* multi-record reads: CH+1 records, all but the last as continuations */
+    if (fn == 20 || fn == 33) {
+        int count = msg[M_CH] + 1;
+        uint8_t rr[3];
+        memcpy(rr, r + M_FCB + F_R0, 3);
+        int al = 0, done = 0;
+        for (int i = 0; i < count; i++) {
+            al = run_cfn(&q);
+            r[M_AL] = (uint8_t)al;
+            r[M_BL] = (uint8_t)al;
+            r[M_BH] = 0;
+            if (al) {
+                r[M_FCD] &= ~FCD_RPREC;
+                break;
+            }
+            done++;
+            if (i == count - 1)
+                break;
+            r[M_FCD] |= FCD_CONT;
+            send_reply(lk, r, now);
+            r[M_FCD] &= ~FCD_CONT;
+            uint32_t x = fcb_rr(r + M_FCB) + 1;
+            fcb_set_rr(r + M_FCB, x);
+        }
+        r[M_FCD] &= ~FCD_CONT;
+        memcpy(r + M_FCB + F_R0, rr, 3);
+        if (verbose >= 2 || al > 1 || (al == 1 && verbose)) {
+            char extra[32];
+            snprintf(extra, sizeof(extra), " (%d of %d records)", done, count);
+            log_req(lk, msg, tfn, fn, al, extra);
+        }
+        send_reply(lk, r, now);
+        return;
+    }
+
+    int al = run_cfn(&q);
+    if (al < 0) {
+        log_req(lk, msg, tfn, fn, 0xFF, " (not served)");
+        al = 0xFF;
+    } else
+        log_req(lk, msg, tfn, fn, al, NULL);
+    r[M_AL] = (uint8_t)al;
+    r[M_BL] = (uint8_t)al;
+    r[M_BH] = 0;
+    if ((fn == 17 || fn == 18) && al == 0xFF)
+        r[M_FCD] &= ~FCD_RPREC;
+    send_reply(lk, r, now);
+}

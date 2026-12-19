@@ -73,7 +73,7 @@ def main():
         "qemu-system-i386", "-machine", "isapc", "-cpu", "486", "-m", "4", "-display", "none",
         "-drive", "file=%s,format=raw,if=floppy" % img, "-boot", "a", "-monitor", "none",
         "-serial", "tcp:127.0.0.1:%d,server=on,wait=off" % cport,
-        "-chardev", "socket,id=tdfs,host=127.0.0.1,port=%d,reconnect=1" % lport,
+        "-chardev", "socket,id=tdfs,host=127.0.0.1,port=%d,reconnect=1,nodelay=on" % lport,
         "-serial", "chardev:tdfs"])
     ok = False
     try:

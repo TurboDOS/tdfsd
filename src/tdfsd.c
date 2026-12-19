@@ -110,6 +110,7 @@ static char *trim(char *s)
  *   suffix = Q
  *   sysdrive = A
  *   drive A = /srv/tdos/A
+ *   drive C = /srv/tdos/C ro      (read-only)
  */
 static void read_config(const char *path, int must_exist)
 {
@@ -155,6 +156,12 @@ static void read_config(const char *path, int must_exist)
             if (n < 0 || n > 15 || d[1]) {
                 fprintf(stderr, "%s:%d: bad drive letter\n", path, ln);
                 exit(2);
+            }
+            size_t vl = strlen(v);
+            if (vl > 3 && !strcasecmp(v + vl - 3, " ro")) {
+                cfg.drive_ro[n] = 1;
+                v[vl - 3] = 0;
+                v = trim(v);
             }
             snprintf(cfg.drive[n], sizeof(cfg.drive[n]), "%s", v);
         } else {

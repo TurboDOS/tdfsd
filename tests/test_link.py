@@ -110,7 +110,7 @@ class TdfsdTest(unittest.TestCase):
         body = bytes([0, 17, 0, 0, 0, 0, 0, 0]) + fcb
         r = self.p.request(P.message(fcd=0x08 | 0x40 | 0x01, body=body))
         self.assertEqual(r[0], 0x13)
-        self.assertEqual(r[10], 0x80)
+        self.assertEqual(r[10], 0x89)  # request FCD + reply bit, no record
         self.assertEqual(r[11], 0xFF)  # AL
         self.assertEqual(r[12], 17)    # CL echoed
 

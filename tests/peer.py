@@ -51,6 +51,7 @@ class Peer:
         self.boot_id = boot_id
         self.node = node
         self.last_rx_seq = None
+        self.inbox = []
 
     def close(self):
         self.sock.close()
@@ -139,20 +140,37 @@ class Peer:
 
     def request(self, msg, timeout=3.0):
         """Send one DATA message, wait for its ACK and for the reply DATA."""
+        self.send_msg(msg, timeout)
+        r = self.recv_msg(timeout)
+        if r is None:
+            raise AssertionError("timed out waiting for the reply")
+        return r
+
+    def send_msg(self, msg, timeout=3.0):
+        """Send one DATA message and wait for its ACK only; replies that
+        arrive meanwhile are kept for recv_msg."""
         self.send(DATA, self.txseq, msg)
-        got_ack = False
-        reply = None
         deadline = time.time() + timeout
-        while not (got_ack and reply is not None):
+        while True:
             f = self.recv_frame(max(0, deadline - time.time()))
             if f is None:
-                raise AssertionError("timed out (ack=%s reply=%s)" % (got_ack, reply))
+                raise AssertionError("timed out waiting for ACK")
             if f[0] == ACK and f[1] == self.txseq:
-                got_ack = True
-            elif f[0] == DATA:
-                if f[1] == self.last_rx_seq:
-                    continue
+                break
+            if f[0] == DATA and f[1] != self.last_rx_seq:
                 self.last_rx_seq = f[1]
-                reply = f[2]
+                self.inbox.append(f[2])
         self.txseq ^= 1
-        return reply
+
+    def recv_msg(self, timeout=3.0):
+        """Next DATA message from the server, or None."""
+        if self.inbox:
+            return self.inbox.pop(0)
+        deadline = time.time() + timeout
+        while True:
+            f = self.recv_frame(max(0, deadline - time.time()))
+            if f is None:
+                return None
+            if f[0] == DATA and f[1] != self.last_rx_seq:
+                self.last_rx_seq = f[1]
+                return f[2]

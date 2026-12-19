@@ -1,9 +1,8 @@
 /*
  * msg.c - TurboDOS network message handling.
  *
- * Phase 1: decode and log every request, answer the slave download
- * exchange, and give every file-system request a "not found / failed" reply
- * so the requester never hangs.  The function handlers come in phase 2.
+ * Answers the slave download exchange here and passes every other request
+ * to the file server (fs.c).
  */
 #include "tdfsd.h"
 
@@ -45,7 +44,7 @@ const char *fn_name(int tfn, int fn)
 }
 
 /* "A:NAME.TYP" from the FCB in a request, for the log. */
-static void fcb_text(const uint8_t *fcb, char *out, size_t n)
+void fcb_text(const uint8_t *fcb, char *out, size_t n)
 {
     char name[16];
     int k = 0;
@@ -77,6 +76,7 @@ void msg_link_reset(struct link *lk, const char *why)
         lk->dl = NULL;
         logmsg(1, "link %d: download abandoned (%s)", lk->id, why);
     }
+    fs_link_reset(lk);
     logmsg(1, "link %d: sessions dropped (%s)", lk->id, why);
 }
 
@@ -164,28 +164,5 @@ void msg_receive(struct link *lk, uint8_t *q, int len, uint64_t now)
         return;
     }
 
-    int tfn = (q[M_USR] & 0x20) != 0;
-    int fn = q[M_CL];
-    int user = q[M_USR] & 0x1F;
-    char what[32] = "";
-    if (q[M_FCD] & FCD_RQFCB && len >= M_FCB + 36)
-        fcb_text(q + M_FCB, what, sizeof(what));
-
-    uint8_t r[LK_MAXMSG];
-    reply_header(r, q);
-    memcpy(r + M_AL, q + M_AL, M_USR + 1 - M_AL);
-    int al = 0xFF;
-    if (tfn && fn == 0)
-        al = 0; /* log off: nothing to clean up yet */
-    r[M_AL] = (uint8_t)al;
-    if (!tfn) {
-        r[M_BL] = (uint8_t)al;
-        r[M_BH] = 0;
-    }
-    r[M_LEN] = M_USR + 1;
-
-    logmsg(1, "link %d: %c%d %s %s user %d (pid %u, from %04X) -> %02X%s", lk->id, tfn ? 'T' : 'C', fn,
-           fn_name(tfn, fn), what, user, q[M_PID], q[M_OID] | (q[M_OID + 1] << 8), al,
-           al == 0xFF ? " (not yet served)" : "");
-    link_send_msg(lk, r, r[M_LEN], now);
+    fs_request(lk, q, len, now);
 }
