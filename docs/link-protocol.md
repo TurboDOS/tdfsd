@@ -130,5 +130,7 @@ tdfsd reaches the frames in one of two ways:
   CAP_NET_RAW), using the interface's own address. This is the path for a
   real PC with an NE2000-compatible card on the same Ethernet segment.
 
-The slave still boots over the serial link (BOOTSER with suffix N); only the
-operating system it loads uses Ethernet.
+The NE2000 slave can boot over the serial link (BOOTSER with suffix N) or
+over Ethernet (BOOTNE, the same loader built with `-DNE2K`), which sends the
+download exchange in Ethernet frames. CKTVIO (virtio-net, suffix V) uses
+the same frames, each preceded in memory by the 10-byte virtio-net header.

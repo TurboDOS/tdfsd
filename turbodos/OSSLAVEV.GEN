@@ -1,0 +1,8 @@
+; OSSLAVEV.GEN - diskless TurboDOS slave for a QEMU PC, served by tdfsd
+STDSLAVE	; standard slave package
+CPMSUP		; CP/M support functions
+CKTVIO		; CKTDRA: virtio-net to tdfsd (legacy virtio-net-pci)
+CONPC		; CONDRA: console on COM1
+NITPC		; HDWNIT, 50 Hz clock tick
+MSTPC		; memory table (640K) and sign-on message
+PATCH		; patch space

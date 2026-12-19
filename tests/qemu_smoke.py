@@ -25,6 +25,7 @@ def free_port():
 
 
 EBOOT = "--eboot" in sys.argv
+VIRTIO = "--virtio" in sys.argv
 
 
 def slave_qemu_args(cport, lport, eport=None, index=0, snapshot=True):
@@ -36,8 +37,10 @@ def slave_qemu_args(cport, lport, eport=None, index=0, snapshot=True):
     command line the slave also boots over the NE2000 (BOOTNE) and has no
     serial link at all."""
     eboot = EBOOT and eport
-    img = os.path.join(ROOT, "build", "tdosbootE.img" if eboot else "tdosbootN.img" if eport else "tdosboot.img")
-    args = ["qemu-system-i386", "-machine", "isapc", "-cpu", "486", "-m", "4", "-display", "none",
+    virtio = VIRTIO and eport
+    img = os.path.join(ROOT, "build", "tdosbootV.img" if virtio else "tdosbootE.img" if eboot else
+                       "tdosbootN.img" if eport else "tdosboot.img")
+    args = ["qemu-system-i386", "-machine", "pc" if virtio else "isapc", "-cpu", "486", "-m", "4", "-display", "none",
             "-drive", "file=%s,format=raw,if=floppy%s" % (img, ",snapshot=on" if snapshot else ""),
             "-boot", "a", "-monitor", "none",
             "-serial", "tcp:127.0.0.1:%d,server=on,wait=off" % cport]
@@ -47,17 +50,20 @@ def slave_qemu_args(cport, lport, eport=None, index=0, snapshot=True):
     if eport:
         args += ["-netdev", "dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=%d,"
                  "remote.type=inet,remote.host=127.0.0.1,remote.port=%d" % (free_port(), eport),
-                 "-device", "ne2k_isa,netdev=n0,iobase=0x300,irq=9,mac=52:54:00:00:01:%02x" % (index + 1)]
+                 "-device", ("virtio-net-pci,netdev=n0,disable-modern=on,mac=52:54:00:00:02:%02x" if virtio else
+                             "ne2k_isa,netdev=n0,iobase=0x300,irq=9,mac=52:54:00:00:01:%02x") % (index + 1)]
     return args
 
 
 def transport_conf(eport):
     """tdfsd config lines for the transport chosen by slave_qemu_args."""
-    return "suffix = N\nether = udp:127.0.0.1:%d\n" % eport if eport else ""
+    if not eport:
+        return ""
+    return "suffix = %s\nether = udp:127.0.0.1:%d\n" % ("V" if VIRTIO else "N", eport)
 
 
 def system_file(eport):
-    return os.path.join(ROOT, "build", "OSSLAVEN.SYS" if eport else "OSSLAVEQ.SYS")
+    return os.path.join(ROOT, "build", ("OSSLAVEV.SYS" if VIRTIO else "OSSLAVEN.SYS") if eport else "OSSLAVEQ.SYS")
 
 
 class Console:

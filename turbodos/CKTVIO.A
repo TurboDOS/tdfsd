@@ -1,0 +1,765 @@
+;
+;	CKTVIO.A - TurboDOS network circuit driver over a legacy virtio-net
+;	PCI device (QEMU virtio-net-pci,disable-modern=on), speaking the
+;	tdfsd link protocol in raw Ethernet frames exactly as CKTNE2 does
+;	(EtherType 0x88B5, see docs/link-protocol.md "Ethernet").
+;
+;	CKTIN_  initialisation, called from HDWNIT (interrupts disabled)
+;	CKTDR_  CL=0 receive a message into the buffer at DX
+;	        CL=1 send the message in the buffer at DX
+;	        AL=0 ok; AL=-1 with DX = address of the crashed peer
+;
+;	The device is found with the PCI BIOS (INT 1Ah, B102h), so no 32-bit
+;	instruction is needed; its legacy registers are 16-bit I/O ports.
+;	Rings and buffers live at a fixed place below 640K that the memory
+;	table leaves out (VIOSEG, 40K from physical 0x90000):
+;	  0x90000  receive queue 0 (descriptors, avail, used: 3 pages)
+;	  0x93000  transmit queue 1 (3 pages)
+;	  0x96000  RXN (16) receive buffers of 1536 bytes
+;	  0x9C000  TXN (8) transmit buffers of 256 bytes
+;	Queues of up to 256 entries fit. Everything is polled.
+;
+;	Timing comes from PCTICK# (50 Hz, module NITPC).
+;
+	MODULE	"CKTVIO"
+;
+F_DATA	==	1
+F_ACK	==	2
+F_HELLO	==	3
+F_PING	==	4
+F_PONG	==	5
+TMORTX	==	25			; ticks to wait for an ACK (500 ms)
+MAXTX	==	6			; sends before giving up
+TPING	==	100			; ticks of silence before a PING (2 s)
+THELLO	==	50			; ticks between HELLOs until answered
+MAXRX	==	196			; largest link frame (type, seq, payload)
+; legacy virtio PCI registers (I/O BAR 0)
+VFEAT	==	0x00			; device features
+VGFEAT	==	0x04			; guest features
+VQPFN	==	0x08			; queue address (page number)
+VQSIZE	==	0x0C			; queue size
+VQSEL	==	0x0E			; queue select
+VQNOTE	==	0x10			; queue notify
+VSTAT	==	0x12			; device status
+VMAC	==	0x14			; device config: MAC address
+; memory layout (paragraphs)
+VIOSEG	==	0x9000			; rings start at physical 0x90000
+RXQSEG	==	0x9000			; queue 0: desc +0, avail +0x1000, used +0x2000
+TXQSEG	==	0x9300			; queue 1
+RXBSEG	==	0x9600			; receive buffers
+TXBSEG	==	0x9C00			; transmit buffers
+RXN	==	16			; receive buffers posted
+TXN	==	8			; transmit buffers (frames in flight)
+RXBLEN	==	1536
+VHDR	==	10			; virtio-net header in front of each frame
+;
+	LOC	Data#
+;
+PEERAD::WORD	0x0101			; patch point: address of tdfsd
+;
+HELPL:	BYTE	1,0			; HELLO payload: version 1, flags 0
+HELNOD::WORD	0x0100			; patch point: our address in HELLO
+MYBOOT:	WORD	0,0			; our boot id
+;
+RXSPH:	WORD	0			; message-received semaphore
+	WORD	RXSPH+2
+	WORD	RXSPH+2
+TXMX:	WORD	1			; one sender at a time
+	WORD	TXMX+2
+	WORD	TXMX+2
+POLND:	WORD	0,0,&POLL		; poll node (1.43 format)
+;
+VBASE:	WORD	0			; I/O base of the device, 0 = none found
+QSIZE:	WORD	0			; queue size (both queues)
+QMASK:	WORD	0			; QSIZE-1
+RXSEEN:	WORD	0			; receive used index we have handled
+RXAVL:	WORD	0			; receive avail index we have posted
+TXAVL:	WORD	0			; transmit avail index we have posted
+MYMAC:	RES	6			; our Ethernet address (device config)
+PEERMC:	BYTE	0xFF,0xFF,0xFF,0xFF,0xFF,0xFF	; tdfsd's, broadcast until known
+RXPKT:	RES	16			; Ethernet header and link length word
+RBUF:	RES	MAXRX+4			; type, seq, payload (follows RXPKT)
+SLOTF:	BYTE	0			; 0xFF = SLOT holds a message
+SLOT:	RES	MAXRX			; received message for the circuit process
+LASTRX:	BYTE	0xFF			; seq of last DATA accepted, 0xFF = none
+TXSEQ:	BYTE	0			; our DATA sequence bit
+ACKED:	BYTE	0			; 0xFF = current DATA acknowledged
+TRIES:	BYTE	0
+TXMSG:	WORD	0			; message being sent
+TXSTRT:	WORD	0			; tick when the current send started
+TXBUSY:	BYTE	0			; 0xFF = the device is in use by a sender
+ACKP:	BYTE	0xFF			; ACK to send (seq), 0xFF = none
+PONGP:	BYTE	0			; 0xFF = PONG to send
+PINGP:	BYTE	0			; 0xFF = PING to send
+HELLOP:	BYTE	0xFF			; HELLO to send (seq), 0xFF = none
+PEERUP:	BYTE	0			; 0xFF = peer answering
+PEERKN:	BYTE	0			; 0xFF = PEERBT is valid
+PEERBT:	WORD	0,0			; peer boot id
+CRASHF:	BYTE	0			; 0xFF = report peer crash to TurboDOS
+PINGT:	WORD	0			; tick of last frame received / PING
+PINGS:	BYTE	0			; PINGs sent without an answer
+HELLOT:	WORD	0			; tick of last HELLO sent
+;
+	LOC	Code#
+;
+;	Initialisation
+;
+CKTIN_::
+	PUSH	ES
+	CLD
+	MOV	AX,=0xB102		; PCI BIOS: find device 1AF4:1000
+	MOV	CX,=0x1000		; (legacy virtio-net)
+	MOV	DX,=0x1AF4
+	XOR	SI,SI
+	INT	=0x1A
+	JNC	__F
+	JMP	__NO
+__F:	PUSH	BX			; BH = bus, BL = device/function
+	MOV	AX,=0xB109		; BAR 0 (I/O)
+	MOV	DI,=0x10
+	INT	=0x1A
+	AND	CX,=0xFFFC
+	MOV	VBASE,CX
+	POP	BX
+	PUSH	BX
+	MOV	AX,=0xB109		; command: I/O space and bus master on
+	MOV	DI,=0x04
+	INT	=0x1A
+	OR	CX,=0x0005
+	POP	BX
+	MOV	AX,=0xB10C
+	MOV	DI,=0x04
+	INT	=0x1A
+;
+	MOV	AL,=0			; reset, acknowledge, driver
+	CALL	VSTATW
+	MOV	AL,=1
+	CALL	VSTATW
+	MOV	AL,=3
+	CALL	VSTATW
+	MOV	DX,VBASE		; features: only the MAC in config space
+	ADD	DX,=VFEAT
+	IN	AX,DX
+	AND	AX,=0x0020
+	MOV	DX,VBASE
+	ADD	DX,=VGFEAT
+	OUT	DX,AX
+	MOV	AX,=RXQSEG		; queue 0 (receive)
+	XOR	BX,BX
+	CALL	QSETUP
+	MOV	AX,=TXQSEG		; queue 1 (transmit)
+	MOV	BX,=1
+	CALL	QSETUP
+	MOV	DX,VBASE		; our MAC address
+	ADD	DX,=VMAC
+	MOV	AX,DS
+	MOV	ES,AX
+	MOV	DI,&MYMAC
+	MOV	CX,=6
+__M:	IN	AL,DX
+	STOS	BYTE
+	INC	DX
+	LOOP	__M
+;
+	MOV	AX,=RXQSEG		; post the receive buffers
+	MOV	ES,AX
+	XOR	BX,BX			; buffer number
+__RB:	MOV	DI,BX			; descriptor BX: 16 bytes each
+	MOV	CL,=4
+	SHL	DI,CL
+	MOV	AX,=RXBLEN		; physical address 0x96000 + BX*1536
+	MUL	BX
+	ADD	AX,=0x6000
+	ADC	DX,=9
+	ES MOV	[DI],AX
+	ES MOV	2[DI],DX
+	XOR	AX,AX
+	ES MOV	4[DI],AX
+	ES MOV	6[DI],AX
+	ES MOV	WORD 8[DI],=RXBLEN
+	ES MOV	10[DI],AX
+	ES MOV	WORD 12[DI],=2	; device writes it
+	ES MOV	14[DI],AX
+	CALL	RXPOST
+	INC	BX
+	CMP	BX,=RXN
+	JB	__RB
+	MOV	AX,=TXQSEG		; transmit descriptors: buffer i at
+	MOV	ES,AX			; physical 0x9C000 + i*256
+	XOR	BX,BX
+__TB:	MOV	DI,BX
+	MOV	CL,=4
+	SHL	DI,CL
+	MOV	AX,BX
+	MOV	AH,AL
+	XOR	AL,AL
+	ADD	AX,=0xC000
+	ES MOV	[DI],AX
+	ES MOV	WORD 2[DI],=9
+	XOR	AX,AX
+	ES MOV	4[DI],AX
+	ES MOV	6[DI],AX
+	ES MOV	8[DI],AX
+	ES MOV	10[DI],AX
+	ES MOV	12[DI],AX		; device reads it
+	ES MOV	14[DI],AX
+	INC	BX
+	CMP	BX,=TXN
+	JB	__TB
+	MOV	AL,=7			; driver ready
+	CALL	VSTATW
+	XOR	AX,AX			; tell the device about the buffers
+	CALL	VNOTE
+__NO:	POP	ES
+;
+	XOR	AL,AL			; boot id: CMOS seconds and minutes,
+	OUT	=0x70,AL		; PIT channel 0 count
+	IN	AL,=0x71
+	MOV	AH,AL
+	MOV	AL,=2
+	OUT	=0x70,AL
+	IN	AL,=0x71
+	MOV	MYBOOT,AX
+	XOR	AL,AL
+	OUT	=0x43,AL
+	IN	AL,=0x40
+	MOV	AH,AL
+	IN	AL,=0x40
+	XOR	AX,=0x5A5A
+	MOV	MYBOOT+2,AX
+;
+	MOV	AX,PCTICK#
+	MOV	HELLOT,AX
+	MOV	PINGT,AX
+	MOV	HELLOP,=0		; first HELLO goes out on the first poll
+	MOV	DX,&POLND
+	CALL	LNKPOL#
+	RET
+;
+;	VSTATW: device status := AL.  VNOTE: notify queue AX.
+;
+VSTATW:	MOV	DX,VBASE
+	ADD	DX,=VSTAT
+	OUT	DX,AL
+	RET
+VNOTE:	MOV	DX,VBASE
+	ADD	DX,=VQNOTE
+	OUT	DX,AX
+	RET
+;
+;	QSETUP: queue BX lives at paragraph AX (page aligned): clear its
+;	3 pages, read its size, give the device its page number.
+;
+QSETUP:	PUSH	ES
+	MOV	ES,AX
+	PUSH	AX
+	XOR	DI,DI
+	MOV	CX,=0x1800		; 3 pages of words
+	XOR	AX,AX
+	REP STOS WORD
+	MOV	DX,VBASE
+	ADD	DX,=VQSEL
+	MOV	AX,BX
+	OUT	DX,AX
+	MOV	DX,VBASE
+	ADD	DX,=VQSIZE
+	IN	AX,DX
+	MOV	QSIZE,AX
+	DEC	AX
+	MOV	QMASK,AX
+	POP	AX			; page number = paragraph / 256
+	MOV	AL,AH
+	XOR	AH,AH
+	MOV	DX,VBASE
+	ADD	DX,=VQPFN
+	OUT	DX,AX
+	POP	ES
+	RET
+;
+;	RXPOST: put receive descriptor BX in the avail ring (ES = RXQSEG).
+;	The avail ring starts at offset 0x1000: flags, idx, ring[].
+;
+RXPOST:	MOV	DI,RXAVL
+	AND	DI,QMASK
+	SHL	DI,=1
+	ES MOV	0x1004[DI],BX
+	INC	RXAVL
+	MOV	AX,RXAVL
+	XOR	DI,DI
+	ES MOV	0x1002[DI],AX
+	RET
+;
+;	Driver entry
+;
+CKTDR_::
+	OR	CL,CL
+	JZ	RECV
+	DEC	CL
+	JZ	SEND
+	XOR	AL,AL
+	RET
+;
+;	Receive: wait for a message (or a crash report)
+;
+RECV:	PUSH	DI
+__W:	PUSH	DX
+	MOV	BX,&RXSPH
+	CALL	WAIT#
+	POP	DX
+	CMP	CRASHF,=0
+	JZ	__M
+	MOV	CRASHF,=0
+	MOV	AL,=0xFF
+	MOV	DX,PEERAD
+	POP	DI
+	RET
+__M:	CMP	SLOTF,=0
+	JZ	__W			; stale signal: wait again
+	MOV	DI,DX
+	ADD	DI,=4			; skip the linkage
+	MOV	CL,SLOT			; MSGLEN
+	MOV	AL,[DI]			; preset maximum
+	CMP	CL,AL
+	JBE	__C
+	MOV	CL,AL
+__C:	XOR	CH,CH
+	PUSH	SI
+	PUSH	ES
+	MOV	AX,DS
+	MOV	ES,AX
+	MOV	SI,&SLOT
+	CLD
+	REP MOVS BYTE
+	POP	ES
+	POP	SI
+	MOV	SLOTF,=0
+	XOR	AL,AL
+	POP	DI
+	RET
+;
+;	Send: frame the message, wait for its ACK, retry
+;
+SEND:	PUSH	DI
+	MOV	DI,DX
+	ADD	DI,=4			; message
+	MOV	AL,[DI]
+	TEST	AL,AL
+	JNZ	__G
+	POP	DI			; MSGLEN 0: TurboDOS says recovery
+	XOR	AL,AL			; is done; nothing to send
+	RET
+__G:	MOV	TXMSG,DI
+	MOV	CX,=150			; wait up to 3 s for the peer
+__PU:	CMP	PEERUP,=0
+	JNZ	__UP
+	PUSH	CX
+	MOV	BX,=1
+	CALL	DELAY#
+	POP	CX
+	LOOP	__PU
+	JMP	__F0
+__UP:	MOV	BX,&TXMX
+	CALL	WAIT#
+	MOV	TRIES,=0
+__TX:	MOV	ACKED,=0
+	CALL	TXGET
+	PUSH	SI
+	MOV	SI,TXMSG
+	MOV	CL,[SI]
+	XOR	CH,CH
+	MOV	AL,=F_DATA
+	MOV	AH,TXSEQ
+	CALL	TXFRM
+	CALL	SNDCTL
+	POP	SI
+	MOV	TXBUSY,=0
+	MOV	AX,PCTICK#
+	MOV	TXSTRT,AX
+__WA:	CMP	ACKED,=0
+	JNZ	__OK
+	MOV	AX,PCTICK#
+	SUB	AX,TXSTRT
+	CMP	AX,=TMORTX
+	JAE	__RT
+	MOV	BX,=0			; courtesy dispatch: polls run
+	CALL	DELAY#
+	JMPS	__WA
+__RT:	INC	TRIES
+	CMP	TRIES,=MAXTX
+	JB	__TX
+	MOV	BX,&TXMX
+	CALL	SIGNAL#
+__F0:	MOV	AL,=0xFF
+	MOV	DX,PEERAD
+	POP	DI
+	RET
+__OK:	XOR	TXSEQ,=1
+	MOV	BX,&TXMX
+	CALL	SIGNAL#
+	XOR	AL,AL
+	POP	DI
+	RET
+;
+;	TXGET: take the transmitter (TXBUSY), giving way while it is in use
+;
+TXGET:	PUSHF
+	CLI
+	CMP	TXBUSY,=0
+	JZ	__G
+	POPF
+	MOV	BX,=0
+	CALL	DELAY#
+	JMPS	TXGET
+__G:	MOV	TXBUSY,=0xFF
+	POPF
+	RET
+;
+;	Poll routine: receive frames, run timers, send pending control frames
+;
+POLL:	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	SI
+	PUSH	DI
+	PUSH	ES
+	MOV	AX,DS
+	MOV	ES,AX
+	CLD
+	PUSHF				; the card is shared with senders
+	CLI
+	CMP	TXBUSY,=0
+	JNZ	__B
+	MOV	TXBUSY,=0xFF
+	POPF
+	CMP	VBASE,=0		; no device: nothing to do
+	JZ	__T
+	MOV	CX,=8			; at most 8 frames per poll
+__RL:	PUSH	CX
+	CALL	RXFRM
+	POP	CX
+	JZ	__T
+	LOOP	__RL
+__T:	CALL	TIMERS
+	CALL	SNDCTL
+	MOV	TXBUSY,=0
+	JMPS	__X
+__B:	POPF
+__X:	POP	ES
+	POP	DI
+	POP	SI
+	POP	DX
+	POP	CX
+	POP	BX
+	RET
+;
+;	RXFRM: take one frame from the receive used ring. ZF=1 if none.
+;	(Caller owns the device; ES = DS.)
+;
+RXFRM:	PUSH	ES
+	MOV	AX,=RXQSEG
+	MOV	ES,AX
+	XOR	DI,DI
+	ES MOV	AX,0x2002[DI]		; used idx
+	CMP	AX,RXSEEN
+	JNZ	__G
+	POP	ES
+	RET				; ZF=1: nothing new
+__G:	MOV	DI,RXSEEN		; used ring entry: id (dword), len (dword)
+	AND	DI,QMASK
+	MOV	CL,=3
+	SHL	DI,CL
+	ES MOV	BX,0x2004[DI]	; buffer number
+	ES MOV	CX,0x2008[DI]	; bytes written, header included
+	INC	RXSEEN
+	POP	ES
+	PUSH	BX
+	SUB	CX,=VHDR
+	JB	__RP
+	CMP	CX,=16+MAXRX		; read what fits
+	JBE	__L
+	MOV	CX,=16+MAXRX
+__L:	PUSH	CX
+	MOV	AX,=RXBLEN/16		; buffer paragraph: RXBSEG + BX*96
+	MUL	BX
+	ADD	AX,=RXBSEG
+	MOV	SI,=VHDR
+	MOV	DI,&RXPKT
+	PUSH	DS
+	MOV	DS,AX
+	REP MOVS BYTE			; ES = system data
+	POP	DS
+	POP	CX
+	CMP	CX,=18
+	JB	__RP
+	CMP	WORD RXPKT+12,=0xB588	; EtherType 0x88B5
+	JNZ	__RP
+	MOV	AX,RXPKT+14		; payload length
+	ADD	AX,=18
+	CMP	AX,CX
+	JA	__RP
+	MOV	SI,&RXPKT+6		; learn tdfsd's address
+	MOV	DI,&PEERMC
+	MOV	CX,=6
+	REP MOVS BYTE
+	MOV	CX,RXPKT+14
+	ADD	CX,=2
+	CALL	FRAMEIN
+__RP:	POP	BX			; give the buffer back to the device
+	PUSH	ES
+	MOV	AX,=RXQSEG
+	MOV	ES,AX
+	CALL	RXPOST
+	POP	ES
+	XOR	AX,AX
+	CALL	VNOTE
+	OR	SP,SP			; ZF=0: a frame was taken
+	RET
+;
+;	FRAMEIN: a complete frame is in RBUF (type, seq, payload), CX = its
+;	length (payload + 2). Ethernet has its own CRC, so none is checked here.
+;
+FRAMEIN:
+	MOV	AX,PCTICK#		; any good frame means the peer lives
+	MOV	PINGT,AX
+	MOV	PINGS,=0
+	MOV	AL,RBUF			; type
+	MOV	AH,RBUF+1		; seq
+	CMP	AL,=F_DATA
+	JZ	FDATA
+	CMP	AL,=F_ACK
+	JZ	FACK
+	CMP	AL,=F_HELLO
+	JZ	FHELLO
+	CMP	AL,=F_PING
+	JNZ	__X
+	MOV	PONGP,=0xFF
+__X:	RET
+;
+FACK:	CMP	AH,TXSEQ
+	JNZ	__X
+	MOV	ACKED,=0xFF
+__X:	RET
+;
+FDATA:	CMP	AH,LASTRX
+	JNZ	__NEW
+	MOV	ACKP,AH			; duplicate: ACK again
+	RET
+__NEW:	CMP	SLOTF,=0
+	JNZ	__X			; no room: no ACK, peer retries
+	MOV	DX,CX
+	SUB	DX,=2			; payload length
+	CMP	DX,=11
+	JB	__X
+	CMP	DX,=184
+	JA	__X
+	CMP	RBUF+2,DL		; must equal MSGLEN
+	JNZ	__X
+	PUSH	ES
+	MOV	AX,DS
+	MOV	ES,AX
+	MOV	SI,&RBUF+2
+	MOV	DI,&SLOT
+	MOV	CX,DX
+	REP MOVS BYTE
+	POP	ES
+	MOV	SLOTF,=0xFF
+	MOV	AL,RBUF+1
+	MOV	LASTRX,AL
+	MOV	ACKP,AL
+	MOV	BX,&RXSPH
+	CALL	SIGNAL#
+__X:	RET
+;
+FHELLO:	CMP	CX,=10
+	JB	__X
+	MOV	SI,&RBUF
+	MOV	AX,6[SI]		; peer boot id
+	MOV	DX,8[SI]
+	CMP	PEERKN,=0
+	JZ	__1ST
+	CMP	AX,PEERBT
+	JNZ	__RST
+	CMP	DX,PEERBT+2
+	JZ	__UP
+__RST:	MOV	LASTRX,=0xFF		; peer restarted: report it once
+	MOV	TXSEQ,=0
+	MOV	CRASHF,=0xFF
+	PUSH	AX
+	PUSH	DX
+	MOV	BX,&RXSPH
+	CALL	SIGNAL#
+	POP	DX
+	POP	AX
+	JMPS	__SET
+__1ST:	MOV	LASTRX,=0xFF
+__SET:	MOV	PEERBT,AX
+	MOV	PEERBT+2,DX
+	MOV	PEERKN,=0xFF
+__UP:	MOV	PEERUP,=0xFF
+	CMP	BYTE RBUF+1,=0
+	JNZ	__X
+	MOV	HELLOP,=1		; asked to answer
+__X:	RET
+;
+;	TIMERS: HELLO until answered, PING after silence, peer loss
+;
+TIMERS:	MOV	AX,PCTICK#
+	CMP	PEERUP,=0
+	JNZ	__UP
+	MOV	BX,AX
+	SUB	BX,HELLOT
+	CMP	BX,=THELLO
+	JB	__X
+	MOV	HELLOT,AX
+	MOV	HELLOP,=0
+	RET
+__UP:	MOV	BX,AX
+	SUB	BX,PINGT
+	CMP	BX,=TPING
+	JB	__X
+	MOV	PINGT,AX
+	CMP	PINGS,=3
+	JB	__P
+	MOV	PEERUP,=0		; three PINGs unanswered: peer gone
+	MOV	PINGS,=0
+	MOV	HELLOT,AX
+	MOV	HELLOP,=0
+	MOV	CRASHF,=0xFF
+	MOV	BX,&RXSPH
+	JMP	SIGNAL#
+__P:	INC	PINGS
+	MOV	PINGP,=0xFF
+__X:	RET
+;
+;	SNDCTL: send pending control frames (caller owns TXBUSY)
+;
+SNDCTL:	PUSH	SI
+	CMP	ACKP,=0xFF
+	JZ	__1
+	MOV	AH,ACKP
+	MOV	ACKP,=0xFF
+	MOV	AL,=F_ACK
+	XOR	CX,CX
+	CALL	TXFRM
+__1:	CMP	PONGP,=0
+	JZ	__2
+	MOV	PONGP,=0
+	MOV	AX,=F_PONG
+	XOR	CX,CX
+	CALL	TXFRM
+__2:	CMP	PINGP,=0
+	JZ	__3
+	MOV	PINGP,=0
+	MOV	AX,=F_PING
+	XOR	CX,CX
+	CALL	TXFRM
+__3:	CMP	HELLOP,=0xFF
+	JZ	__4
+	MOV	AH,HELLOP
+	MOV	HELLOP,=0xFF
+	MOV	AL,=F_HELLO
+	MOV	SI,&HELPL
+	MOV	CX,=8
+	CALL	TXFRM
+__4:	POP	SI
+	RET
+;
+;	TXFRM: send one frame. AL=type, AH=seq, DS:SI=payload, CX=length
+;	(caller owns the device)
+;
+TXFRM:	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	SI
+	PUSH	DI
+	PUSH	ES
+	CMP	VBASE,=0
+	JNZ	__GO
+	JMP	__X
+__GO:	PUSH	AX
+	MOV	BX,=0			; wait while TXN frames are in flight
+__TW:	PUSH	ES
+	MOV	AX,=TXQSEG
+	MOV	ES,AX
+	XOR	DI,DI
+	ES MOV	AX,0x2002[DI]		; used idx
+	POP	ES
+	NEG	AX
+	ADD	AX,TXAVL
+	CMP	AX,=TXN
+	JB	__TF
+	PUSH	BX
+	MOV	BX,=0			; let the dispatcher (and QEMU) run
+	CALL	DELAY#
+	POP	BX
+	DEC	BX
+	JNZ	__TW
+__TF:	MOV	BX,TXAVL		; buffer and descriptor TXAVL mod TXN
+	AND	BX,=TXN-1
+	MOV	AX,BX			; segment TXBSEG + BX*16
+	SHL	AX,=1
+	SHL	AX,=1
+	SHL	AX,=1
+	SHL	AX,=1
+	ADD	AX,=TXBSEG
+	MOV	ES,AX
+	CLD
+	XOR	DI,DI
+	XOR	AX,AX			; virtio-net header: all zero
+	STOS	WORD
+	STOS	WORD
+	STOS	WORD
+	STOS	WORD
+	STOS	WORD
+	POP	AX			; type, seq
+	PUSH	AX
+	PUSH	SI
+	PUSH	CX
+	MOV	SI,&PEERMC
+	MOV	CX,=6
+	REP MOVS BYTE
+	MOV	SI,&MYMAC
+	MOV	CX,=6
+	REP MOVS BYTE
+	POP	CX
+	POP	SI
+	PUSH	AX
+	MOV	AX,=0xB588		; EtherType 0x88B5
+	STOS	WORD
+	MOV	AX,CX			; payload length
+	STOS	WORD
+	POP	AX
+	STOS	WORD			; type, seq
+	REP MOVS BYTE			; payload
+	MOV	CX,DI			; length with header, at least 60 of frame
+	CMP	CX,=VHDR+60
+	JAE	__LN
+	MOV	CX,=VHDR+60
+__LN:	MOV	AX,=TXQSEG
+	MOV	ES,AX
+	MOV	DI,BX			; descriptor length
+	PUSH	CX
+	MOV	CL,=4
+	SHL	DI,CL
+	POP	CX
+	ES MOV	8[DI],CX
+	MOV	DI,TXAVL
+	AND	DI,QMASK
+	SHL	DI,=1
+	ES MOV	0x1004[DI],BX
+	INC	TXAVL
+	MOV	AX,TXAVL
+	XOR	DI,DI
+	ES MOV	0x1002[DI],AX
+	MOV	AX,=1			; notify queue 1
+	CALL	VNOTE
+	POP	AX
+__X:	POP	ES
+	POP	DI
+	POP	SI
+	POP	DX
+	POP	CX
+	POP	BX
+	RET
+;
+	END
