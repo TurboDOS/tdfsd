@@ -5,7 +5,7 @@
 #   scripts/sysgen.sh TOOLDIR [OUTDIR [SUFFIX]]
 #
 # SUFFIX Q (default) is the serial-link slave (CKTSER), N the NE2000 one
-# (CKTNE2). The modules assembled are the turbodos/*.A files that
+# (CKTNE2), V the virtio-net one (CKTVIO). The modules assembled are the turbodos/*.A files that
 # OSSLAVEx.GEN names.
 #
 # TOOLDIR must hold TASM.CMD, TLINK.CMD, PACKAGE.CMD, the distribution .O

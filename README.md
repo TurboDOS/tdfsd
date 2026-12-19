@@ -86,7 +86,7 @@ the download still runs over the serial link, then the system talks to tdfsd
 over Ethernet only. In QEMU the card is `ne2k_isa` at 0x300 with
 `-netdev dgram` to tdfsd's `ether = udp:127.0.0.1:PORT`; on a real network
 tdfsd uses `ether = eth0` (raw socket, needs CAP_NET_RAW). A 600 KB COPY
-takes about 1.9 s (about 315 KB/s), against 17.5 s on serial.
+took about 1.9 s (about 315 KB/s) with link protocol version 1, against 17.5 s on serial; see "Link speed" below for the current figures.
 
 `build/tdosbootE.img` (`scripts/build-boot.sh build E`) is BOOTNE: the same
 loader built with `-DNE2K`, which downloads `OSSLAVEN.SYS` over the NE2000,

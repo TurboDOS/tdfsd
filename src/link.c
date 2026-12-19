@@ -1,5 +1,6 @@
 /*
- * link.c - framing, CRC, stop-and-wait DATA/ACK, HELLO and keepalive.
+ * link.c - framing, CRC, stop-and-wait DATA/ACK (ACK carried in DATA from
+ * protocol version 2), HELLO and keepalive.
  * See docs/link-protocol.md.
  */
 #include "tdfsd.h"
