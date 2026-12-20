@@ -7,11 +7,18 @@
 # over the NE2000, so the machine needs no serial link at all.
 # SUFFIX W builds BOOTVE: tdosbootW.img downloads OSSLAVEV.SYS over
 # virtio-net (QEMU -machine pc).
+# SUFFIX U builds BOOTUND: bootund.0, a PXE network boot program (not a
+# floppy) that downloads OSSLAVEU.SYS over the boot ROM's UNDI stack.
 set -e
 cd "$(dirname "$0")/.."
 out=${1:-build}
 mkdir -p "$out"
 sfx=${2:-Q}
+if [ "$sfx" = U ]; then
+    nasm -f bin -DUNDI -DSUFX="'U'" -o "$out/bootund.0" boot/bootser.asm
+    echo "$out/bootund.0"
+    exit 0
+fi
 if [ "$sfx" = Q ]; then name=tdosboot; else name=tdosboot$sfx; fi
 if [ "$sfx" = E ]; then
     nasm -f bin -DNE2K -DSUFX="'N'" -o "$out/bootserE.bin" boot/bootser.asm

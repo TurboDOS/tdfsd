@@ -1,0 +1,11 @@
+; OSSLAVEU.GEN - diskless TurboDOS slave on a PC booted over PXE (bootund.0):
+; the network through the boot ROM's UNDI stack, the PC's own screen and keyboard
+STDSLAVE	; standard slave package
+CPMSUP		; CP/M support functions
+CKTUND		; CKTDRA: PXE UNDI (any NIC that PXE boots) to tdfsd
+CONANS		; CONDRA: screen (video memory, ANSI) and keyboard
+NITUND		; HDWNIT, BIOS 18.2 Hz clock tick
+MSTUND		; memory table (up to the UNDI stack) and sign-on message
+NETSVC		; serve requests from other machines (T-function 41 and more)
+USRSUP		; T-function 41 dispatcher: user modules USRFCA-USRFCH
+PATCH		; patch space

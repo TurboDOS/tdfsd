@@ -1,0 +1,39 @@
+;
+;	ANSIDEMO.A - show the ANSI emulation of a TurboDOS console.  Writes
+;	its text with direct console output (function 6), which passes ESC
+;	through, then with function 2 for comparison.
+;
+	MODULE	"ANSIDEMO"
+;
+	LOC	Data#
+;
+TEXT:	BYTE	0x1B,"[2J",0x1B,"[H"
+	BYTE	"ANSI test: ",0x1B,"[1mbold",0x1B,"[0m ",0x1B,"[7mreverse",0x1B,"[0m "
+	BYTE	0x1B,"[31mred ",0x1B,"[32mgreen ",0x1B,"[34mblue "
+	BYTE	0x1B,"[93mbright-yellow ",0x1B,"[44;97m white-on-blue ",0x1B,"[0m",13,10
+	BYTE	0x1B,"[5;10Hat row 5 col 10"
+	BYTE	0x1B,"[8;30H",0x1B,"[42m  green box  ",0x1B,"[0m"
+	BYTE	0x1B,"[11;1Hline to erase -> XXXXXXXXXX",0x1B,"[11;18H",0x1B,"[K(erased)"
+	BYTE	0x1B,"[13;1HABCDEFGH",0x1B,"[13;3H",0x1B,"[2P  <- CD deleted"
+	BYTE	0x1B,"[15;1H12345",0x1B,"[15;2H",0x1B,"[3@"
+	BYTE	0x1B,"[17;1H",0x1B,"[s",0x1B,"[17;60Hsaved/restored ->",0x1B,"[u<- here"
+	BYTE	0x1B,"[19;1H",0x1B,"[1;36mcyan bold",0x1B,"[0m, tab:",9,"|",9,"|"
+	BYTE	0x1B,"[21;1Hdone",13,10,0
+;
+	LOC	Code#
+;
+START::	MOV	SI,&TEXT
+__L:	MOV	DL,[SI]
+	OR	DL,DL
+	JZ	__X
+	PUSH	SI
+	MOV	CL,=6			; direct console output
+	INT	0xE0
+	POP	SI
+	INC	SI
+	JMPS	__L
+__X:	XOR	CL,CL
+	XOR	DL,DL
+	INT	0xE0
+;
+	END
