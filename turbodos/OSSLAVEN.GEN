@@ -5,4 +5,6 @@ CKTNE2		; CKTDRA: NE2000 Ethernet to tdfsd (ne2k_isa, 0x300)
 CONPC		; CONDRA: console on COM1
 NITPC		; HDWNIT, 50 Hz clock tick
 MSTPC		; memory table (640K) and sign-on message
+NETSVC		; serve requests from other machines (T-function 41 and more)
+USRSUP		; T-function 41 dispatcher: user modules USRFCA-USRFCH
 PATCH		; patch space

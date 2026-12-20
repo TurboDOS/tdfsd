@@ -19,12 +19,15 @@
 #define FT_HELLO 0x03
 #define FT_PING 0x04
 #define FT_PONG 0x05
+#define FT_UNREACH 0x06 /* version 3: payload = a node address tdfsd cannot reach */
 
-#define LK_VERSION 2 /* 2: DATA frames may carry an ACK (seq bits 7, 6) */
+#define LK_VERSION 3 /* 2: DATA frames may carry an ACK (seq bits 7, 6); 3: node assignment, UNREACH */
 #define LK_PIGGY 0x80
 #define LK_PIGGY_SEQ 0x40
 #define LK_ACKNOW 0x20 /* sender has more DATA queued: ACK at once */
 #define LK_HF_POLLED 0x01 /* HELLO flag: peer runs the link only during its own requests */
+#define LK_HF_ASSIGN 0x02 /* HELLO flag: peer asks tdfsd for a node */
+#define NODE_ANY 0x0100   /* placeholder address: "no node of my own" */
 #define LK_MAXFRAME 196   /* type + seq + payload + crc, unstuffed */
 #define LK_MAXMSG 184     /* largest TurboDOS message (MSGLEN 0xB8) */
 #define LK_RETRY_MS 500
@@ -95,6 +98,14 @@ struct config {
     uint8_t mac[6];       /* tdfsd's Ethernet address */
     char spooldir[1024];  /* finished print jobs; default <sysdir>/spool */
     char printer_cmd[16][1024]; /* command each job is piped into, "" = none */
+    uint16_t assign_lo, assign_hi; /* nodes handed out on the fly */
+    int route;            /* 1: pass messages between machines */
+    char nodefile[1024];  /* where assigned nodes are remembered, "" = nowhere */
+    int npin;             /* peer = NODE mac|tty ID: fixed nodes */
+    struct {
+        uint16_t node;
+        char ident[96];
+    } pin[64];
 };
 
 extern struct config cfg;
@@ -119,6 +130,11 @@ struct link {
     uint64_t pkt_last;     /* last frame from this peer */
     int id;
     char peername[64];
+    int is_tty;           /* a serial line (tty = ...) */
+
+    /* network address (docs/link-protocol.md, "Addressing") */
+    uint16_t node;        /* the peer's node, 0 = private link (not routed) */
+    int node_claimed;     /* the peer chose it (else tdfsd assigned it) */
 
     /* receive side */
     uint8_t rbuf[LK_MAXFRAME + 8];
@@ -172,12 +188,21 @@ uint64_t link_next_deadline(struct link *lk);
 int link_send_msg(struct link *lk, const uint8_t *msg, int len, uint64_t now);
 void link_start(struct link *lk, uint64_t now);
 void link_input_packet(struct link *lk, const uint8_t *frame, int n, uint64_t now);
+void link_send_unreach(struct link *lk, uint16_t node);
+void link_send_hello(struct link *lk, int seq);
 
 /* msg.c */
 void msg_receive(struct link *lk, uint8_t *msg, int len, uint64_t now);
 void msg_link_reset(struct link *lk, const char *why);
 const char *fn_name(int tfn, int fn);
 void fcb_text(const uint8_t *fcb, char *out, size_t n);
+
+/* node.c */
+void node_load(void);
+int node_parse_pin(const char *v);
+void node_hello(struct link *lk, int version, int flags, uint16_t node);
+void node_release(struct link *lk);
+int node_route(struct link *lk, uint8_t *msg, int len, uint64_t now);
 
 /* fs.c */
 int prt_list_out(int link, const uint8_t *key, int printer, int dl, const uint8_t *data);
@@ -191,5 +216,7 @@ void fs_link_reset(struct link *lk);
 uint64_t now_ms(void);
 void logmsg(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void trace_frame(struct link *lk, int dir, const uint8_t *f, int n);
+struct link *link_by_node(uint16_t node);
+int link_list(struct link **out, int max);
 
 #endif

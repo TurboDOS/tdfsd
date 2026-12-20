@@ -108,15 +108,34 @@ static void send_data(struct link *lk, const struct txmsg *m)
     send_frame(lk, FT_DATA, seq, m->data, m->len);
 }
 
+/* Version 3 adds the peer's node (0 = none yet, or a private link) after
+   the boot id; older peers ignore the extra bytes. */
 static void send_hello(struct link *lk, uint8_t seq)
 {
-    uint8_t p[8];
+    uint8_t p[10];
     p[0] = LK_VERSION;
     p[1] = 0;
     p[2] = cfg.node & 0xFF;
     p[3] = cfg.node >> 8;
     memcpy(p + 4, &my_boot_id, 4);
-    send_frame(lk, FT_HELLO, seq, p, 8);
+    p[8] = lk->node & 0xFF;
+    p[9] = lk->node >> 8;
+    send_frame(lk, FT_HELLO, seq, p, 10);
+}
+
+void link_send_hello(struct link *lk, int seq)
+{
+    send_hello(lk, (uint8_t)seq);
+}
+
+/* Tell a version 3 peer that a node is gone; its driver reports that node
+   as crashed, which ends any request waiting on it. */
+void link_send_unreach(struct link *lk, uint16_t node)
+{
+    if (lk->peer_version < 3)
+        return;
+    uint8_t p[2] = {node & 0xFF, node >> 8};
+    send_frame(lk, FT_UNREACH, 0, p, 2);
 }
 
 void link_init(struct link *lk, int fd, int id, const char *peer)
@@ -297,7 +316,11 @@ static void frame_in(struct link *lk, uint64_t now)
         lk->peer_version = pl[0];
         lk->peer_flags = pl[1];
         lk->hello_ok = 1;
-        if (seq == 0)
+        uint16_t had = lk->node;
+        node_hello(lk, pl[0], pl[1], node);
+        /* answer, and tell the peer its node even when it did not ask for
+           an answer (it answered our HELLO before it had a node) */
+        if (seq == 0 || lk->node != had)
             send_hello(lk, 1);
         break;
     }

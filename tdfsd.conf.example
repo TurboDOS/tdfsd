@@ -26,3 +26,11 @@ drive B = /srv/tdos/B
 #ether = udp:127.0.0.1:7011     # QEMU -netdev dgram (NE2000 or virtio-net)
 #ether = eth0                   # real NE2000 machines (needs CAP_NET_RAW)
 #mac = 02:00:54:44:46:53        # tdfsd's address on udp ports
+
+# Network addresses (docs/link-protocol.md, "Addressing"). Every machine is
+# on tdfsd's circuit; a driver that asks for a node gets the next free one.
+#assign   = 0x0120-0x01FE        # nodes handed out on the fly
+#peer     = 0x0111 mac 52:54:00:00:01:01   # a fixed node for one machine
+#peer     = 0x0112 tty /dev/ttyUSB0
+#nodefile = /var/lib/tdfsd/nodes # remember the nodes handed out
+#route    = allow                # tdfsd-only: no messages between machines

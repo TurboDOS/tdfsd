@@ -29,6 +29,7 @@ F_HELLO	==	3
 TACKD	==	2			; ticks an ACK may wait to ride on a DATA
 F_PING	==	4
 F_PONG	==	5
+F_UNRE	==	6			; UNREACH: a node tdfsd cannot reach
 TMORTX	==	25			; ticks to wait for an ACK (500 ms)
 MAXTX	==	6			; sends before giving up
 TPING	==	100			; ticks of silence before a PING (2 s)
@@ -63,8 +64,11 @@ NEBASE::WORD	0x300			; patch point: card I/O base
 CKTIRQ::BYTE	9			; patch point: its IRQ (0xFF = none)
 PEERAD::WORD	0x0101			; patch point: address of tdfsd
 ;
-HELPL:	BYTE	2,0			; HELLO payload: version 2, flags 0
-HELNOD::WORD	0x0100			; patch point: our address in HELLO
+HELPL:	BYTE	3,0			; HELLO payload: version 3, flags
+HELNOD::WORD	0x0100			; patch point: our address in HELLO;
+					; 0x0100 = ask tdfsd for a node
+NODEOK:	BYTE	0			; 0xFF = our node is settled
+CRASHN:	WORD	0			; node to report crashed, 0 = tdfsd
 MYBOOT:	WORD	0,0			; our boot id
 ;
 RXSPH:	WORD	0			; message-received semaphore
@@ -204,6 +208,12 @@ __MA:	XOR	AL,AL
 	MOV	HELLOT,AX
 	MOV	PINGT,AX
 	MOV	HELLOP,=0		; first HELLO goes out on the first poll
+	CMP	HELNOD,=0x0100
+	JNZ	__CL
+	OR	BYTE HELPL+1,=2		; no node of our own: ask tdfsd
+	JMPS	__NI
+__CL:	MOV	NODEOK,=0xFF		; built with a node: claim it
+__NI:
 	MOV	DX,&POLND
 	CALL	LNKPOL#
 	RET
@@ -291,8 +301,12 @@ __W:	PUSH	DX
 	JZ	__M
 	MOV	CRASHF,=0
 	MOV	AL,=0xFF
-	MOV	DX,PEERAD
-	POP	DI
+	MOV	DX,CRASHN		; a node tdfsd reported (UNREACH)
+	MOV	CRASHN,=0
+	TEST	DX,DX
+	JNZ	__CR
+	MOV	DX,PEERAD		; else tdfsd itself
+__CR:	POP	DI
 	RET
 __M:	CMP	SLOTF,=0
 	JZ	__W			; stale signal: wait again
@@ -331,14 +345,19 @@ SEND:	PUSH	DI
 	RET
 __G:	MOV	TXMSG,DI
 	MOV	CX,=150			; wait up to 3 s for the peer
-__PU:	CMP	PEERUP,=0
+__PU:	CMP	PEERUP,=0		; and for our node: NETREQ stamps
+	JZ	__PW			; it into every request
+	CMP	NODEOK,=0
 	JNZ	__UP
-	PUSH	CX
+__PW:	PUSH	CX
 	MOV	BX,=1
 	CALL	DELAY#
 	POP	CX
 	LOOP	__PU
+	CMP	PEERUP,=0
+	JNZ	__NG
 	JMP	__F0
+__NG:	MOV	NODEOK,=0xFF		; no node given: stay a private link
 __UP:	MOV	BX,&TXMX
 	CALL	WAIT#
 	MOV	TRIES,=0
@@ -551,7 +570,10 @@ FRAMEIN:
 	JNZ	__NH
 	JMP	FHELLO
 __NH:
-	CMP	AL,=F_PING
+	CMP	AL,=F_UNRE
+	JNZ	__NU
+	JMP	FUNRE
+__NU:	CMP	AL,=F_PING
 	JNZ	__X
 	MOV	PONGP,=0xFF
 __X:	RET
@@ -616,6 +638,17 @@ FHELLO:	CMP	CX,=10
 	MOV	SI,&RBUF
 	MOV	AL,2[SI]		; peer protocol version
 	MOV	PEERV,AL
+	CMP	AL,=3			; version 3: our node follows the boot id
+	JB	__V2
+	CMP	CX,=12
+	JB	__NN
+	MOV	AX,10[SI]
+	TEST	AX,AX
+	JZ	__NN
+	CALL	SETNOD
+	JMPS	__NN
+__V2:	MOV	NODEOK,=0xFF		; older tdfsd: no nodes, private link
+__NN:
 	MOV	AX,6[SI]		; peer boot id
 	MOV	DX,8[SI]
 	CMP	PEERKN,=0
@@ -801,5 +834,44 @@ __DD:	CALL	DMAEND
 	POP	CX
 	POP	BX
 	RET
+;;
+;	FUNRE: UNREACH from tdfsd: report that node to TurboDOS as crashed,
+;	so a request waiting on it ends. One report at a time.
 ;
+FUNRE:	CMP	CX,=4
+	JB	__X
+	CMP	CRASHF,=0
+	JNZ	__X
+	MOV	SI,&RBUF
+	MOV	AX,2[SI]
+	MOV	CRASHN,AX
+	MOV	CRASHF,=0xFF
+	MOV	BX,&RXSPH
+	JMP	SIGNAL#
+__X:	RET
+;
+;	SETNOD: tdfsd gave us node AX. Put it in our CKTAST entry, where
+;	NETREQ takes our address from, and in HELLO: later HELLOs claim it,
+;	so we keep it when tdfsd restarts.
+;
+SETNOD:	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	MOV	HELNOD,AX
+	AND	BYTE HELPL+1,=0xFD
+	MOV	DX,&CKTDR_
+	MOV	BX,&CKTAST#
+	MOV	CL,NMBCKT#
+	XOR	CH,CH
+__L:	CMP	2[BX],DX
+	JNZ	__N
+	MOV	[BX],AX
+__N:	ADD	BX,=4
+	LOOP	__L
+	MOV	NODEOK,=0xFF
+	POP	DX
+	POP	CX
+	POP	BX
+	RET
+
 	END

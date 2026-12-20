@@ -8,7 +8,8 @@ import struct
 import time
 
 FLAG, ESC = 0x7E, 0x7D
-DATA, ACK, HELLO, PING, PONG = 1, 2, 3, 4, 5
+DATA, ACK, HELLO, PING, PONG, UNREACH = 1, 2, 3, 4, 5, 6
+HF_POLLED, HF_ASSIGN = 1, 2
 
 
 def crc16(data):
@@ -62,10 +63,10 @@ class Peer:
     def send(self, ftype, seq, payload=b"", corrupt=False):
         self.send_raw(frame(ftype, seq, payload, corrupt))
 
-    def hello(self, seq=0, boot_id=None):
+    def hello(self, seq=0, boot_id=None, version=1, flags=0):
         if boot_id is not None:
             self.boot_id = boot_id
-        self.send(HELLO, seq, struct.pack("<BBHI", 1, 0, self.node, self.boot_id))
+        self.send(HELLO, seq, struct.pack("<BBHI", version, flags, self.node, self.boot_id))
 
     def _parse(self):
         while True:
