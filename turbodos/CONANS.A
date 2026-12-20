@@ -1,0 +1,1168 @@
+;
+;	CONANS.A - TurboDOS console for a PC's own screen and keyboard,
+;	with ANSI (VT100/xterm subset) emulation.
+;
+;	Output goes straight into video memory (B800, or B000 when the BIOS
+;	reports the monochrome mode 7), 80 x 25; the hardware cursor is set
+;	through INT 10h. Input comes from the BIOS keyboard (INT 16h) into a
+;	64-byte type-ahead buffer, filled by a poll routine (as CONIPC and
+;	KBDIPC, Software 2000's IBM PC drivers, do), so a process waiting
+;	for a key never holds up the others. Ctrl-Break (INT 1Bh) and the
+;	attention character flush type-ahead and queue ATNCHR.
+;
+;	CONDR_ CH=console number (ignored), DL=function:
+;	  0 status: AL=-1 and CL=char if a character is waiting (not consumed)
+;	  1 input:  AL=char, waiting if necessary
+;	  2 output: char in CL
+;	  8/9 enter/leave error-message mode: CR LF
+;	  10 conditional output: AL=-1 (the screen is never busy)
+;
+;	Output understands CR LF BS HT BEL, FF and FFCHR (clear screen), and
+;	  ESC 7 8 D M E c, ESC ( x, ESC ) x (ignored)
+;	  CSI n A B C D E F G d, r;c H f, n J, n K, n X, n @, n P, n L, n M,
+;	  t;b r, s u, 6n 5n, c, ?25 h l, and m: 0 1 4 5 7 22 24 25 27
+;	  30-37 39 40-47 49 90-97 100-107
+;	Keys: arrows, Home, End, PgUp, PgDn, Ins, Del send the xterm
+;	sequences (ESC [ A ... ESC [ 3 ~), F1-F4 ESC O P-S, F5-F10 ESC [ 15 ~ ...
+;
+	MODULE	"CONANS"
+;
+NCOL	==	80
+NROW	==	25
+KBSIZ	==	64			; type-ahead buffer (power of 2)
+;
+	LOC	Data#
+;
+FFCHR::	BYTE	0x1A			; patch point: TurboDOS clear-screen char
+VSEG:	WORD	0xB800			; video memory segment
+CURSHP:	WORD	0x0607			; cursor shape (start/end scan line)
+ROW:	BYTE	0			; cursor
+COL:	BYTE	0
+WRAPF:	BYTE	0			; 0xFF = last column written: wrap next
+TOP:	BYTE	0			; scroll region
+BOT:	BYTE	NROW-1
+SROW:	BYTE	0			; saved cursor (ESC 7, CSI s)
+SCOL:	BYTE	0
+ATTR:	BYTE	0x07			; current attribute
+FG:	BYTE	7			; colours (CGA order) and SGR flags
+BG:	BYTE	0
+BOLD:	BYTE	0
+BLINK:	BYTE	0
+REV:	BYTE	0
+STATE:	BYTE	0			; 0 text, 1 after ESC, 2 in CSI, 3 skip one
+PRIV:	BYTE	0			; CSI ? seen
+NPAR:	BYTE	0			; parameters seen
+PIDX:	BYTE	0			; parameter being collected
+PARS:	WORD	0,0,0,0,0,0,0,0
+CMAP:	BYTE	0,4,2,6,1,5,3,7		; ANSI colour -> CGA colour
+NUMBF:	BYTE	0,0,0,0,0,0
+;
+KBUF:	RES	KBSIZ			; type-ahead
+KIN:	WORD	0
+KOUT:	WORD	0
+KBUSY:	BYTE	0			; 0xFF = KPOLR running
+WAITF:	BYTE	0			; 0xFF = CIN waits on CISPH
+BRKFL:	BYTE	0			; 0xFF = Ctrl-Break pressed
+CISPH:	WORD	0			; console input semaphore
+	WORD	CISPH+2
+	WORD	CISPH+2
+KPOL:	WORD	0,0,&KPOLR		; poll node (1.43 format)
+;
+; extended key (scan code) -> string
+KXTAB:	BYTE	0x48
+	WORD	&KUP
+	BYTE	0x50
+	WORD	&KDN
+	BYTE	0x4D
+	WORD	&KRT
+	BYTE	0x4B
+	WORD	&KLT
+	BYTE	0x47
+	WORD	&KHOM
+	BYTE	0x4F
+	WORD	&KEND
+	BYTE	0x49
+	WORD	&KPGU
+	BYTE	0x51
+	WORD	&KPGD
+	BYTE	0x52
+	WORD	&KINS
+	BYTE	0x53
+	WORD	&KDEL
+	BYTE	0x3B
+	WORD	&KF1
+	BYTE	0x3C
+	WORD	&KF2
+	BYTE	0x3D
+	WORD	&KF3
+	BYTE	0x3E
+	WORD	&KF4
+	BYTE	0x3F
+	WORD	&KF5
+	BYTE	0x40
+	WORD	&KF6
+	BYTE	0x41
+	WORD	&KF7
+	BYTE	0x42
+	WORD	&KF8
+	BYTE	0x43
+	WORD	&KF9
+	BYTE	0x44
+	WORD	&KF10
+	BYTE	0
+KUP:	BYTE	0x1B,"[A",0
+KDN:	BYTE	0x1B,"[B",0
+KRT:	BYTE	0x1B,"[C",0
+KLT:	BYTE	0x1B,"[D",0
+KHOM:	BYTE	0x1B,"[H",0
+KEND:	BYTE	0x1B,"[F",0
+KPGU:	BYTE	0x1B,"[5~",0
+KPGD:	BYTE	0x1B,"[6~",0
+KINS:	BYTE	0x1B,"[2~",0
+KDEL:	BYTE	0x1B,"[3~",0
+KF1:	BYTE	0x1B,"OP",0
+KF2:	BYTE	0x1B,"OQ",0
+KF3:	BYTE	0x1B,"OR",0
+KF4:	BYTE	0x1B,"OS",0
+KF5:	BYTE	0x1B,"[15~",0
+KF6:	BYTE	0x1B,"[17~",0
+KF7:	BYTE	0x1B,"[18~",0
+KF8:	BYTE	0x1B,"[19~",0
+KF9:	BYTE	0x1B,"[20~",0
+KF10:	BYTE	0x1B,"[21~",0
+DAREP:	BYTE	0x1B,"[?1;0c",0
+OKREP:	BYTE	0x1B,"[0n",0
+;
+; ESC x and CSI final characters -> handlers
+ESCTB:	BYTE	'['
+	WORD	&ECSI
+	BYTE	'7'
+	WORD	&ESAVE
+	BYTE	'8'
+	WORD	&ERSTR
+	BYTE	'D'
+	WORD	&EIND
+	BYTE	'M'
+	WORD	&ERI
+	BYTE	'E'
+	WORD	&ENEL
+	BYTE	'c'
+	WORD	&ERIS
+	BYTE	'('
+	WORD	&ESKIP
+	BYTE	')'
+	WORD	&ESKIP
+	BYTE	0
+CSITB:	BYTE	'A'
+	WORD	&CCUU
+	BYTE	'B'
+	WORD	&CCUD
+	BYTE	'C'
+	WORD	&CCUF
+	BYTE	'D'
+	WORD	&CCUB
+	BYTE	'E'
+	WORD	&CCNL
+	BYTE	'F'
+	WORD	&CCPL
+	BYTE	'G'
+	WORD	&CCHA
+	BYTE	'd'
+	WORD	&CVPA
+	BYTE	'H'
+	WORD	&CCUP
+	BYTE	'f'
+	WORD	&CCUP
+	BYTE	'J'
+	WORD	&CED
+	BYTE	'K'
+	WORD	&CEL
+	BYTE	'X'
+	WORD	&CECH
+	BYTE	'@'
+	WORD	&CICH
+	BYTE	'P'
+	WORD	&CDCH
+	BYTE	'L'
+	WORD	&CIL
+	BYTE	'M'
+	WORD	&CDL
+	BYTE	'r'
+	WORD	&CSTBM
+	BYTE	's'
+	WORD	&ESAVE
+	BYTE	'u'
+	WORD	&ERSTR
+	BYTE	'n'
+	WORD	&CDSR
+	BYTE	'c'
+	WORD	&CDA
+	BYTE	'h'
+	WORD	&CSM
+	BYTE	'l'
+	WORD	&CRM
+	BYTE	'm'
+	WORD	&CSGR
+	BYTE	0
+;
+	LOC	Code#
+;
+;	Initialisation (from HDWNIT, interrupts disabled)
+;
+CONNIT::
+	MOV	AH,=0x0F		; video mode
+	INT	0x10
+	CMP	AL,=7
+	JNZ	__C
+	MOV	WORD VSEG,=0xB000	; monochrome adapter
+	MOV	WORD CURSHP,=0x0B0C
+	JMPS	__M
+__C:	MOV	AX,=0x0003		; 80 x 25 colour text
+	INT	0x10
+	MOV	AX,=0x1003		; attribute bit 7 = bright background
+	MOV	BL,=0
+	INT	0x10
+__M:	CALL	RESET
+	MOV	DX,&KPOL		; keyboard poll routine
+	CALL	LNKPOL#
+	PUSH	DS
+	XOR	AX,AX
+	MOV	DS,AX
+	MOV	(0x1B*4)+0,WORD &BRKISR	; Ctrl-Break
+	MOV	(0x1B*4)+2,CS
+	POP	DS
+	RET
+;
+BRKISR:	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	DS
+	CALL	GETSDS#
+	MOV	BRKFL,=0xFF
+	POP	DS
+	POP	DX
+	POP	CX
+	POP	BX
+	POP	AX
+	IRET
+;
+;	Driver entry
+;
+CONDR_::
+	PUSH	SI
+	PUSH	DI
+	PUSH	ES
+	PUSH	BP
+	CLD
+	CALL	__D
+	POP	BP
+	POP	ES
+	POP	DI
+	POP	SI
+	RET
+__D:	MOV	AL,DL
+	CMP	AL,=10
+	JZ	__CO
+	OR	AL,AL
+	JNZ	__1
+	JMP	CSTAT
+__1:	DEC	AL
+	JNZ	__2
+	JMP	CIN
+__2:	DEC	AL
+	JZ	__CO
+	SUB	AL,=8-2
+	JZ	__CR
+	DEC	AL
+	JZ	__CR
+	XOR	AL,AL
+	RET
+__CO:	CALL	COUT
+	MOV	AL,=0xFF
+	RET
+__CR:	MOV	CL,=0x0D
+	CALL	COUT
+	MOV	CL,=0x0A
+	CALL	COUT
+	MOV	AL,=0xFF
+	RET
+;
+;	Status: AL=-1, CL=char if one is waiting. Give way when none is, so
+;	a program polling the console does not hold up the circuit driver.
+;
+CSTAT:	CALL	KPOLR
+	MOV	BX,KOUT
+	CMP	BX,KIN
+	JZ	__N
+	MOV	CL,KBUF[BX]
+	MOV	AL,=0xFF
+	RET
+__N:	XOR	BX,BX
+	CALL	DELAY#
+	XOR	AL,AL
+	RET
+;
+;	Input: wait for a character
+;
+CIN:	CALL	KPOLR
+	CLI
+	MOV	BX,KOUT
+	CMP	BX,KIN
+	JNZ	__G
+	MOV	WAITF,=0xFF
+	MOV	BX,&CISPH
+	CALL	WAIT#
+	JMPS	CIN
+__G:	STI
+	MOV	AL,KBUF[BX]
+	INC	BX
+	AND	BX,=KBSIZ-1
+	MOV	KOUT,BX
+	RET
+;
+;	Keyboard poll routine: move keys from the BIOS into type-ahead
+;
+KPOLR:	CMP	KBUSY,=0
+	JNZ	__X
+	MOV	KBUSY,=0xFF
+	PUSH	SI
+	CMP	BRKFL,=0
+	JZ	__K
+	MOV	BRKFL,=0
+	MOV	CL,ATNCHR#
+	CALL	KSTOR
+__K:	MOV	AH,=1
+	INT	0x16
+	JZ	__D
+	MOV	AH,=0
+	INT	0x16
+	OR	AL,AL
+	JZ	__E
+	CMP	AL,=0xE0
+	JNZ	__A
+	OR	AH,AH
+	JNZ	__E
+__A:	MOV	CL,AL
+	CALL	KSTOR
+	JMPS	__K
+__E:	MOV	AL,AH			; extended key: scan code
+	CALL	KEXT
+	JMPS	__K
+__D:	POP	SI
+	MOV	KBUSY,=0
+__X:	RET
+;
+;	KSTOR: CL into type-ahead (the attention character flushes it)
+;
+KSTOR:	CMP	CL,ATNCHR#
+	JNZ	__1
+	MOV	AX,KIN
+	MOV	KOUT,AX
+__1:	MOV	BX,KIN
+	MOV	AX,BX
+	INC	AX
+	AND	AX,=KBSIZ-1
+	CMP	AX,KOUT
+	JZ	__X			; full
+	MOV	KBUF[BX],CL
+	MOV	KIN,AX
+	CMP	WAITF,=0
+	JZ	__X
+	MOV	WAITF,=0
+	MOV	BX,&CISPH
+	CALL	SIGNAL#
+__X:	RET
+;
+;	KSTRS: the 0-terminated string at SI into type-ahead
+;
+KSTRS:	MOV	CL,[SI]
+	OR	CL,CL
+	JZ	__X
+	PUSH	SI
+	CALL	KSTOR
+	POP	SI
+	INC	SI
+	JMPS	KSTRS
+__X:	RET
+;
+;	KEXT: extended key AL (scan code) -> its sequence
+;
+KEXT:	MOV	SI,&KXTAB
+__L:	MOV	AH,[SI]
+	OR	AH,AH
+	JZ	__X
+	CMP	AH,AL
+	JZ	__F
+	ADD	SI,=3
+	JMPS	__L
+__F:	MOV	SI,1[SI]
+	CALL	KSTRS
+__X:	RET
+;
+;	COUT: character CL to the screen
+;
+COUT:	MOV	AL,CL
+	AND	AL,=0x7F
+	CMP	STATE,=0
+	JZ	__T
+	JMP	ESCST
+__T:	CMP	AL,=0x20
+	JAE	__P
+	CALL	CTRL
+	JMP	SETCUR
+__P:	CMP	AL,=0x7F
+	JZ	__X
+	CALL	PUTCH
+	JMP	SETCUR
+__X:	RET
+;
+;	CTRL: control character AL
+;
+CTRL:	CMP	AL,=0x1B
+	JNZ	__1
+	MOV	STATE,=1
+	RET
+__1:	CMP	AL,=0x0D
+	JNZ	__2
+	MOV	COL,=0
+	MOV	WRAPF,=0
+	RET
+__2:	CMP	AL,=0x0A
+	JZ	__LF
+	CMP	AL,=0x0B
+	JNZ	__3
+__LF:	MOV	WRAPF,=0
+	JMP	LFEED
+__3:	CMP	AL,=0x08
+	JNZ	__4
+	MOV	WRAPF,=0
+	CMP	COL,=0
+	JZ	__X
+	DEC	COL
+	RET
+__4:	CMP	AL,=0x09
+	JNZ	__5
+	MOV	WRAPF,=0
+	MOV	AL,COL
+	ADD	AL,=8
+	AND	AL,=0xF8
+	CMP	AL,=NCOL-1
+	JBE	__T
+	MOV	AL,=NCOL-1
+__T:	MOV	COL,AL
+	RET
+__5:	CMP	AL,=0x07
+	JNZ	__6
+	MOV	AX,=0x0E07		; the BIOS beeps
+	XOR	BX,BX
+	INT	0x10
+	RET
+__6:	CMP	AL,=0x0C
+	JZ	__FF
+	CMP	AL,FFCHR
+	JNZ	__X
+__FF:	CALL	CLS
+	MOV	ROW,=0
+	MOV	COL,=0
+	MOV	WRAPF,=0
+__X:	RET
+;
+;	PUTCH: printable AL at the cursor; wrap after the last column
+;
+PUTCH:	CMP	WRAPF,=0
+	JZ	__W
+	MOV	WRAPF,=0
+	MOV	COL,=0
+	PUSH	AX
+	CALL	LFEED
+	POP	AX
+__W:	PUSH	AX
+	CALL	POSOF
+	MOV	DI,AX
+	POP	AX
+	MOV	AH,ATTR
+	MOV	ES,VSEG
+	STOS	WORD
+	CMP	COL,=NCOL-1
+	JAE	__E
+	INC	COL
+	RET
+__E:	MOV	WRAPF,=0xFF
+	RET
+;
+;	LFEED: cursor down, scrolling the region at its bottom
+;
+LFEED:	MOV	AL,ROW
+	CMP	AL,BOT
+	JZ	__S
+	CMP	AL,=NROW-1
+	JAE	__X
+	INC	ROW
+__X:	RET
+__S:	MOV	AL,TOP
+	MOV	AH,BOT
+	JMP	SCRUP
+;
+;	SETCUR: hardware cursor to ROW, COL
+;
+SETCUR:	MOV	AH,=2
+	MOV	BH,=0
+	MOV	DH,ROW
+	MOV	DL,COL
+	INT	0x10
+	RET
+;
+;	POSOF: AX = byte offset of ROW, COL.  LINOF: AX = offset of row AL
+;
+POSOF:	MOV	AL,ROW
+	CALL	LINOF
+	MOV	BL,COL
+	XOR	BH,BH
+	SHL	BX,=1
+	ADD	AX,BX
+	RET
+LINOF:	XOR	AH,AH			; AL * 160
+	MOV	BX,AX
+	SHL	AX,=1
+	SHL	AX,=1
+	ADD	AX,BX			; * 5
+	MOV	CL,=5
+	SHL	AX,CL			; * 32
+	RET
+;
+;	BLANK: AX = space in the current attribute
+;
+BLANK:	MOV	AH,ATTR
+	MOV	AL,=0x20
+	RET
+;
+;	FILL: CX blank cells from byte offset DI
+;
+FILL:	JCXZ	__X
+	CALL	BLANK
+	MOV	ES,VSEG
+	CLD
+	REP STOS WORD
+__X:	RET
+;
+;	SCRUP: scroll rows AL..AH up one line.  SCRDN: down one line.
+;
+SCRUP:	MOV	DL,AL
+	MOV	DH,AH
+	CALL	LINOF
+	MOV	DI,AX			; first row
+	MOV	SI,AX
+	ADD	SI,=NCOL*2
+	MOV	AL,DH
+	SUB	AL,DL
+	MOV	AH,=NCOL
+	MUL	AH			; (bottom - top) * 80 cells
+	MOV	CX,AX
+	MOV	ES,VSEG
+	PUSH	DS
+	MOV	DS,VSEG
+	CLD
+	REP MOVS WORD
+	POP	DS
+	MOV	CX,=NCOL		; DI = the bottom row
+	JMP	FILL
+SCRDN:	MOV	DL,AL
+	MOV	DH,AH
+	MOV	AL,DH
+	CALL	LINOF
+	ADD	AX,=NCOL*2-2
+	MOV	DI,AX			; last cell of the bottom row
+	MOV	SI,AX
+	SUB	SI,=NCOL*2
+	MOV	AL,DH
+	SUB	AL,DL
+	MOV	AH,=NCOL
+	MUL	AH
+	MOV	CX,AX
+	MOV	ES,VSEG
+	PUSH	DS
+	MOV	DS,VSEG
+	STD
+	REP MOVS WORD
+	CLD
+	POP	DS
+	MOV	AL,DL
+	CALL	LINOF
+	MOV	DI,AX
+	MOV	CX,=NCOL
+	JMP	FILL
+;
+;	CLS: clear the screen
+;
+CLS:	XOR	DI,DI
+	MOV	CX,=NCOL*NROW
+	JMP	FILL
+;
+;	RESET: power-on state
+;
+RESET:	MOV	FG,=7
+	MOV	BG,=0
+	MOV	BOLD,=0
+	MOV	BLINK,=0
+	MOV	REV,=0
+	CALL	MKATTR
+	MOV	TOP,=0
+	MOV	BOT,=NROW-1
+	MOV	STATE,=0
+	MOV	WRAPF,=0
+	MOV	ROW,=0
+	MOV	COL,=0
+	MOV	SROW,=0
+	MOV	SCOL,=0
+	CALL	CLS
+	MOV	AH,=1			; cursor on
+	MOV	CX,CURSHP
+	INT	0x10
+	JMP	SETCUR
+;
+;	MKATTR: ATTR from FG, BG, BOLD, BLINK, REV
+;
+MKATTR:	MOV	AL,FG
+	CMP	BOLD,=0
+	JZ	__1
+	OR	AL,=8
+__1:	MOV	AH,BG
+	CMP	BLINK,=0
+	JZ	__2
+	OR	AH,=8
+__2:	CMP	REV,=0
+	JZ	__3
+	XCHG	AL,AH
+__3:	MOV	CL,=4
+	SHL	AH,CL
+	OR	AL,AH
+	MOV	ATTR,AL
+	RET
+;
+;	ESCST: character AL in an escape sequence
+;
+ESCST:	CMP	STATE,=3
+	JNZ	__1
+	MOV	STATE,=0		; ESC ( x: x ignored
+	RET
+__1:	CMP	STATE,=1
+	JNZ	__CSI
+	MOV	STATE,=0
+	MOV	BX,&ESCTB
+	JMP	DISP
+__CSI:	CMP	AL,=0x20		; control character inside CSI
+	JAE	__2
+	CALL	CTRL
+	JMP	SETCUR
+__2:	CMP	AL,='0'
+	JB	__3
+	CMP	AL,='9'
+	JA	__3
+	SUB	AL,='0'			; digit
+	XOR	AH,AH
+	MOV	CX,AX
+	MOV	BL,PIDX
+	XOR	BH,BH
+	SHL	BX,=1
+	MOV	AX,PARS[BX]
+	CMP	AX,=999
+	JAE	__D
+	MOV	DX,AX			; * 10 + digit
+	SHL	AX,=1
+	SHL	AX,=1
+	ADD	AX,DX
+	SHL	AX,=1
+	ADD	AX,CX
+	MOV	PARS[BX],AX
+__D:	MOV	AL,PIDX
+	INC	AL
+	MOV	NPAR,AL
+	RET
+__3:	CMP	AL,=';'
+	JNZ	__4
+	CMP	PIDX,=7
+	JAE	__S
+	INC	PIDX
+__S:	MOV	AL,PIDX
+	INC	AL
+	MOV	NPAR,AL
+	RET
+__4:	CMP	AL,='?'
+	JNZ	__5
+	MOV	PRIV,=0xFF
+	RET
+__5:	CMP	AL,=0x40		; intermediate characters: ignore
+	JAE	__6
+	RET
+__6:	MOV	STATE,=0		; final character
+	MOV	BX,&CSITB
+	CALL	DISP
+	JMP	SETCUR
+;
+;	DISP: find AL in the table at BX (char, handler) and call it
+;
+DISP:	MOV	AH,[BX]
+	OR	AH,AH
+	JZ	__X
+	CMP	AH,AL
+	JZ	__F
+	ADD	BX,=3
+	JMPS	DISP
+__F:	CALLI	1[BX]
+__X:	RET
+;
+;	ESC handlers
+;
+ECSI:	MOV	STATE,=2
+	MOV	PRIV,=0
+	MOV	NPAR,=0
+	MOV	PIDX,=0
+	PUSH	DS
+	POP	ES
+	MOV	DI,&PARS
+	MOV	CX,=8
+	XOR	AX,AX
+	CLD
+	REP STOS WORD
+	RET
+ESKIP:	MOV	STATE,=3
+	RET
+ESAVE:	MOV	AL,ROW
+	MOV	SROW,AL
+	MOV	AL,COL
+	MOV	SCOL,AL
+	RET
+ERSTR:	MOV	AL,SROW
+	MOV	ROW,AL
+	MOV	AL,SCOL
+	MOV	COL,AL
+	MOV	WRAPF,=0
+	JMP	SETCUR
+EIND:	MOV	WRAPF,=0
+	CALL	LFEED
+	JMP	SETCUR
+ENEL:	MOV	COL,=0
+	JMPS	EIND
+ERI:	MOV	WRAPF,=0
+	MOV	AL,ROW
+	CMP	AL,TOP
+	JZ	__S
+	OR	AL,AL
+	JZ	__X
+	DEC	ROW
+__X:	JMP	SETCUR
+__S:	MOV	AL,TOP
+	MOV	AH,BOT
+	JMP	SCRDN
+ERIS:	CALL	RESET
+	MOV	KOUT,=0
+	MOV	KIN,=0
+	RET
+;
+;	Parameters.  GETP: AX = parameter BL (0 if absent).  P1: AX =
+;	parameter 0, at least 1.
+;
+GETP:	CMP	BL,NPAR
+	JB	__1
+	XOR	AX,AX
+	RET
+__1:	XOR	BH,BH
+	SHL	BX,=1
+	MOV	AX,PARS[BX]
+	RET
+P1:	MOV	BL,=0
+	CALL	GETP
+	OR	AX,AX
+	JNZ	__X
+	INC	AX
+__X:	RET
+;
+;	CSI handlers
+;
+CCUU:	CALL	P1
+	MOV	AH,ROW
+	SUB	AH,AL
+	JNB	__S
+	MOV	AH,=0
+__S:	MOV	ROW,AH
+	MOV	WRAPF,=0
+	RET
+CCUD:	CALL	P1
+	ADD	AL,ROW
+	CMP	AL,=NROW-1
+	JBE	__S
+	MOV	AL,=NROW-1
+__S:	MOV	ROW,AL
+	MOV	WRAPF,=0
+	RET
+CCUF:	CALL	P1
+	ADD	AL,COL
+	CMP	AL,=NCOL-1
+	JBE	__S
+	MOV	AL,=NCOL-1
+__S:	MOV	COL,AL
+	MOV	WRAPF,=0
+	RET
+CCUB:	CALL	P1
+	MOV	AH,COL
+	SUB	AH,AL
+	JNB	__S
+	MOV	AH,=0
+__S:	MOV	COL,AH
+	MOV	WRAPF,=0
+	RET
+CCNL:	CALL	CCUD
+	MOV	COL,=0
+	RET
+CCPL:	CALL	CCUU
+	MOV	COL,=0
+	RET
+CCHA:	CALL	P1
+	DEC	AL
+	CMP	AL,=NCOL-1
+	JBE	__S
+	MOV	AL,=NCOL-1
+__S:	MOV	COL,AL
+	MOV	WRAPF,=0
+	RET
+CVPA:	CALL	P1
+	DEC	AL
+	CMP	AL,=NROW-1
+	JBE	__S
+	MOV	AL,=NROW-1
+__S:	MOV	ROW,AL
+	MOV	WRAPF,=0
+	RET
+CCUP:	CALL	P1
+	DEC	AL
+	CMP	AL,=NROW-1
+	JBE	__R
+	MOV	AL,=NROW-1
+__R:	MOV	ROW,AL
+	MOV	BL,=1
+	CALL	GETP
+	OR	AX,AX
+	JZ	__C
+	DEC	AX
+__C:	CMP	AX,=NCOL-1
+	JBE	__S
+	MOV	AX,=NCOL-1
+__S:	MOV	COL,AL
+	MOV	WRAPF,=0
+	RET
+;
+CED:	MOV	BL,=0			; erase in display: 0 to end, 1 to cursor, 2 all
+	CALL	GETP
+	CMP	AL,=1
+	JZ	__1
+	CMP	AL,=2
+	JZ	__2
+	CALL	POSOF			; 0
+	MOV	DI,AX
+	MOV	CX,=NCOL*NROW*2
+	SUB	CX,AX
+	SHR	CX,=1
+	JMP	FILL
+__1:	CALL	POSOF
+	SHR	AX,=1
+	INC	AX
+	MOV	CX,AX
+	XOR	DI,DI
+	JMP	FILL
+__2:	JMP	CLS
+CEL:	MOV	BL,=0			; erase in line
+	CALL	GETP
+	CMP	AL,=1
+	JZ	__1
+	CMP	AL,=2
+	JZ	__2
+	CALL	POSOF			; 0: cursor to end of line
+	MOV	DI,AX
+	MOV	CL,=NCOL
+	SUB	CL,COL
+	XOR	CH,CH
+	JMP	FILL
+__1:	MOV	AL,ROW			; 1: start of line to cursor
+	CALL	LINOF
+	MOV	DI,AX
+	MOV	CL,COL
+	XOR	CH,CH
+	INC	CX
+	JMP	FILL
+__2:	MOV	AL,ROW			; 2: whole line
+	CALL	LINOF
+	MOV	DI,AX
+	MOV	CX,=NCOL
+	JMP	FILL
+CECH:	CALL	P1			; erase n characters
+	MOV	DL,=NCOL
+	SUB	DL,COL
+	CMP	AL,DL
+	JBE	__1
+	MOV	AL,DL
+__1:	MOV	CL,AL
+	XOR	CH,CH
+	PUSH	CX
+	CALL	POSOF
+	MOV	DI,AX
+	POP	CX
+	JMP	FILL
+;
+CICH:	CALL	P1			; insert n blanks at the cursor
+	MOV	DL,=NCOL
+	SUB	DL,COL			; cells from the cursor to the end
+	CMP	AL,DL
+	JBE	__1
+	MOV	AL,DL
+__1:	MOV	DH,AL			; n
+	MOV	AL,ROW
+	CALL	LINOF
+	ADD	AX,=NCOL*2-2
+	MOV	DI,AX			; last cell of the line
+	MOV	SI,AX
+	MOV	AL,DH
+	XOR	AH,AH
+	SHL	AX,=1
+	SUB	SI,AX
+	MOV	CL,DL
+	SUB	CL,DH
+	XOR	CH,CH
+	MOV	ES,VSEG
+	PUSH	DS
+	MOV	DS,VSEG
+	STD
+	REP MOVS WORD
+	CLD
+	POP	DS
+	CALL	POSOF
+	MOV	DI,AX
+	MOV	CL,DH
+	XOR	CH,CH
+	JMP	FILL
+CDCH:	CALL	P1			; delete n characters at the cursor
+	MOV	DL,=NCOL
+	SUB	DL,COL
+	CMP	AL,DL
+	JBE	__1
+	MOV	AL,DL
+__1:	MOV	DH,AL
+	CALL	POSOF
+	MOV	DI,AX
+	MOV	SI,AX
+	MOV	AL,DH
+	XOR	AH,AH
+	SHL	AX,=1
+	ADD	SI,AX
+	MOV	CL,DL
+	SUB	CL,DH
+	XOR	CH,CH
+	MOV	ES,VSEG
+	PUSH	DS
+	MOV	DS,VSEG
+	CLD
+	REP MOVS WORD
+	POP	DS
+	MOV	CL,DH			; DI = the cells freed at the end
+	XOR	CH,CH
+	JMP	FILL
+;
+CIL:	CALL	P1			; insert n lines at the cursor
+	MOV	CX,AX
+	MOV	AL,ROW
+	CMP	AL,TOP
+	JB	__X
+	CMP	AL,BOT
+	JA	__X
+__L:	PUSH	CX
+	MOV	AL,ROW
+	MOV	AH,BOT
+	CALL	SCRDN
+	POP	CX
+	LOOP	__L
+	MOV	COL,=0
+__X:	RET
+CDL:	CALL	P1			; delete n lines at the cursor
+	MOV	CX,AX
+	MOV	AL,ROW
+	CMP	AL,TOP
+	JB	__X
+	CMP	AL,BOT
+	JA	__X
+__L:	PUSH	CX
+	MOV	AL,ROW
+	MOV	AH,BOT
+	CALL	SCRUP
+	POP	CX
+	LOOP	__L
+	MOV	COL,=0
+__X:	RET
+;
+CSTBM:	MOV	BL,=0			; scroll region top;bottom
+	CALL	GETP
+	OR	AX,AX
+	JZ	__1
+	DEC	AX
+__1:	MOV	DL,AL
+	MOV	BL,=1
+	CALL	GETP
+	OR	AX,AX
+	JNZ	__2
+	MOV	AL,=NROW
+__2:	DEC	AL
+	CMP	AL,=NROW-1
+	JBE	__3
+	MOV	AL,=NROW-1
+__3:	CMP	DL,AL
+	JAE	__X
+	MOV	TOP,DL
+	MOV	BOT,AL
+	MOV	ROW,=0
+	MOV	COL,=0
+	MOV	WRAPF,=0
+__X:	RET
+;
+CDSR:	MOV	BL,=0			; device status report
+	CALL	GETP
+	CMP	AL,=5
+	JNZ	__6
+	MOV	SI,&OKREP
+	JMP	KSTRS
+__6:	CMP	AL,=6
+	JNZ	__X
+	MOV	CL,=0x1B		; ESC [ row ; col R
+	CALL	KSTOR
+	MOV	CL,='['
+	CALL	KSTOR
+	MOV	AL,ROW
+	INC	AL
+	CALL	KDEC
+	MOV	CL,=';'
+	CALL	KSTOR
+	MOV	AL,COL
+	INC	AL
+	CALL	KDEC
+	MOV	CL,='R'
+	JMP	KSTOR
+__X:	RET
+KDEC:	XOR	AH,AH			; AL in decimal into type-ahead
+	MOV	DL,=10
+	DIV	DL
+	PUSH	AX
+	OR	AL,AL
+	JZ	__1
+	ADD	AL,='0'
+	MOV	CL,AL
+	CALL	KSTOR
+__1:	POP	AX
+	MOV	AL,AH
+	ADD	AL,='0'
+	MOV	CL,AL
+	JMP	KSTOR
+CDA:	MOV	SI,&DAREP		; device attributes: a VT100
+	JMP	KSTRS
+;
+CSM:	MOV	CX,CURSHP		; ?25h: cursor on
+	JMPS	CURSW
+CRM:	MOV	CX,=0x2000		; ?25l: cursor off
+CURSW:	CMP	PRIV,=0
+	JZ	__X
+	MOV	BL,=0
+	PUSH	CX
+	CALL	GETP
+	POP	CX
+	CMP	AX,=25
+	JNZ	__X
+	MOV	AH,=1
+	INT	0x10
+__X:	RET
+;
+CSGR:	MOV	BL,=0			; select graphic rendition
+__L:	PUSH	BX
+	CALL	GETP
+	CALL	SGR1
+	POP	BX
+	INC	BL
+	CMP	BL,NPAR
+	JB	__L
+	JMP	MKATTR
+SGR1:	OR	AX,AX
+	JNZ	__1
+	MOV	FG,=7
+	MOV	BG,=0
+	MOV	BOLD,=0
+	MOV	BLINK,=0
+	MOV	REV,=0
+	RET
+__1:	CMP	AX,=1
+	JNZ	__2
+	MOV	BOLD,=0xFF
+	RET
+__2:	CMP	AX,=22
+	JNZ	__3
+	MOV	BOLD,=0
+	RET
+__3:	CMP	AX,=5
+	JNZ	__4
+	MOV	BLINK,=0xFF
+	RET
+__4:	CMP	AX,=25
+	JNZ	__5
+	MOV	BLINK,=0
+	RET
+__5:	CMP	AX,=7
+	JNZ	__6
+	MOV	REV,=0xFF
+	RET
+__6:	CMP	AX,=27
+	JNZ	__7
+	MOV	REV,=0
+	RET
+__7:	CMP	AX,=39
+	JNZ	__8
+	MOV	FG,=7
+	RET
+__8:	CMP	AX,=49
+	JNZ	__9
+	MOV	BG,=0
+	RET
+__9:	CMP	AX,=30
+	JB	__X
+	CMP	AX,=37
+	JA	__10
+	SUB	AX,=30
+	MOV	BX,AX
+	MOV	AL,CMAP[BX]
+	MOV	FG,AL
+	RET
+__10:	CMP	AX,=40
+	JB	__X
+	CMP	AX,=47
+	JA	__11
+	SUB	AX,=40
+	MOV	BX,AX
+	MOV	AL,CMAP[BX]
+	MOV	BG,AL
+	RET
+__11:	CMP	AX,=90
+	JB	__X
+	CMP	AX,=97
+	JA	__12
+	SUB	AX,=90
+	MOV	BX,AX
+	MOV	AL,CMAP[BX]
+	OR	AL,=8
+	MOV	FG,AL
+	RET
+__12:	CMP	AX,=100
+	JB	__X
+	CMP	AX,=107
+	JA	__X
+	SUB	AX,=100
+	MOV	BX,AX
+	MOV	AL,CMAP[BX]
+	OR	AL,=8
+	MOV	BG,AL
+__X:	RET
+;
+	END

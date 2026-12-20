@@ -26,6 +26,17 @@
 ; gives 1024, older versions 256), its buffers at 0x86000 to 0x888FF, and
 ; the device is reset before the jump to the system. That is
 ; BOOTVE (tdosbootW.img), which loads OSSLAVEV.SYS.
+;
+; With -DUNDI it is a PXE network boot program (NBP), not a boot sector:
+; a PXE boot ROM (or iPXE, or pxelinux) loads it at 0000:7C00 with the
+; ROM's UNDI driver still resident, and it downloads OSSLAVEU.SYS over
+; that UNDI stack, in the same Ethernet frames. It finds the PXE API from
+; the !PXE pointer the ROM leaves on the stack (or INT 1Ah AX=5650h),
+; copies itself to 1800:0000 (the UNDI stack sits at the top of base
+; memory, where the other builds run), receives by polling
+; PXENV_UNDI_ISR with the NIC's IRQ masked, sends with
+; PXENV_UNDI_TRANSMIT (P_UNKNOWN: we build the Ethernet header), and
+; writes its messages to the screen. That is BOOTUND (bootund.0).
 
         bits 16
         cpu 8086
@@ -39,14 +50,23 @@ F_HELLO equ 3
 F_PING  equ 4
 F_PONG  equ 5
 
+%ifdef UNDI
+RUNSEG  equ 0x1800              ; below the UNDI stack at the top of base memory
+%else
 RUNSEG  equ 0x9000              ; where we run
+%endif
 LOADSEG equ 0x0050              ; where the OS is loaded
 RXB     equ 0x1000              ; receive buffer (in RUNSEG, after the code)
 TXB     equ 0x0F00              ; transmit buffer (in RUNSEG, after the code)
-EFB     equ 0x1200              ; Ethernet frame buffer (NE2K, VIRTIO)
+EFB     equ 0x1200              ; Ethernet frame buffer (NE2K, VIRTIO, UNDI)
 
 %ifdef NE2K
 %define ETHER
+%endif
+%ifdef UNDI
+%define ETHER
+UTXB    equ 0x1800              ; Ethernet frame being sent (UNDI)
+EFBMAX  equ 0x0600              ; bytes kept of a received frame (UNDI)
 %endif
 %ifdef VIRTIO
 %define ETHER
@@ -60,6 +80,25 @@ VHDR    equ 10                  ; virtio-net header in front of each frame
 STACK   equ 0xFFFE
 
 start:
+%ifdef UNDI
+        ; PXE NBP entry: CS:IP = 0000:7C00, ES:BX = PXENV+, [SS:SP+4] = !PXE
+        cli
+        mov bp, sp
+        push word [ss:bp + 6]   ; !PXE segment
+        push word [ss:bp + 4]   ; !PXE offset
+        push es                 ; PXENV+ segment
+        push bx                 ; PXENV+ offset
+        xor ax, ax
+        mov ds, ax
+        mov si, 0x7C00
+        mov ax, RUNSEG
+        mov es, ax
+        xor di, di
+        mov cx, 1024            ; all 2 KB of us
+        cld
+        rep movsw
+        jmp RUNSEG:moved_undi
+%else
         ; read our 4 sectors (this one included) to 9000:0000, DL = boot drive
         mov ax, RUNSEG
         mov es, ax
@@ -70,9 +109,27 @@ start:
         int 0x13
         jc .rd
         jmp RUNSEG:moved
+%endif
 
         times 510 - ($ - $$) db 0
         dw 0xAA55               ; end of the boot sector proper
+
+%ifdef UNDI
+moved_undi:
+        mov ax, cs
+        mov ds, ax
+        pop word [pxenv]        ; still on the ROM's stack
+        pop word [pxenv + 2]
+        pop word [bangpxe]
+        pop word [bangpxe + 2]
+        mov es, ax
+        mov ss, ax
+        mov sp, STACK
+        cld
+        sti
+        call undi_init
+        jmp hello
+%endif
 
 moved:
         mov ax, cs
@@ -95,6 +152,7 @@ moved:
         call uart_init
 %endif
 
+hello:
         mov si, msg_hello
         call puts
 
@@ -201,13 +259,31 @@ wait_reply:
         call vstatw
         pop ax
 %endif
+%ifdef UNDI
+        ; hand the PXE API to the system (CKTUND) in the BIOS
+        ; inter-application area 0040:00F0: "UNDI", entry, convention, IRQ
+        push ax
+        xor ax, ax
+        mov es, ax
+        mov word [es:0x4F0], 'UN'
+        mov word [es:0x4F2], 'DI'
+        mov ax, [pxeentry]
+        mov [es:0x4F4], ax
+        mov ax, [pxeentry + 2]
+        mov [es:0x4F6], ax
+        mov al, [pxesp]
+        mov [es:0x4F8], al
+        mov al, [nicirq]
+        mov [es:0x4F9], al
+        pop ax
+%endif
         jmp LOADSEG:0
 
 fail:
         mov si, msg_fail
         call puts
-        hlt
-        jmp fail
+.h:     hlt
+        jmp .h
 
 ; ---- UART ---------------------------------------------------------------
 
@@ -232,12 +308,42 @@ uart_init:                      ; DX = base
         out dx, al              ; MCR: DTR, RTS
         ret
 
-putc1:                          ; AL to COM1
+putc1:                          ; AL to COM1 (UNDI: to the screen)
+%ifdef UNDI
+        push ax
+        push bx
+        mov ah, 0x0E
+        xor bx, bx
+        int 0x10
+        pop bx
+        pop ax
+        ret
+
+puthex:                         ; AL as two hex digits on the screen
+        push ax
+        push cx
+        mov ah, al
+        mov cl, 4
+        shr al, cl
+        call .n
+        mov al, ah
+        and al, 0x0F
+        call .n
+        pop cx
+        pop ax
+        ret
+.n:     add al, '0'
+        cmp al, '9'
+        jbe .p
+        add al, 7
+.p:     jmp putc1
+%else
         push dx
         mov dx, 0x3F8
         call uart_put
         pop dx
         ret
+%endif
 
 puts:                           ; SI = 0-terminated string to COM1
         lodsb
@@ -890,6 +996,359 @@ recv_frame:                     ; -> RXB, CX = length (type, seq, payload); CF=1
         clc
         ret
 
+%elifdef UNDI
+; ---- PXE UNDI (the boot ROM's driver), polled ---------------------------------
+
+PXENV_UNDI_TRANSMIT     equ 0x0008
+PXENV_UNDI_OPEN         equ 0x0006
+PXENV_UNDI_CLOSE        equ 0x0007
+PXENV_UNDI_INITIALIZE   equ 0x0003
+PXENV_UNDI_SHUTDOWN     equ 0x0005
+PXENV_STOP_BASE         equ 0x0076
+PXENV_UNDI_SET_PACKET_FILTER equ 0x000B
+PXENV_UNDI_GET_INFORMATION equ 0x000C
+PXENV_UNDI_ISR          equ 0x0014
+PXENV_UDP_CLOSE         equ 0x0031
+ISR_START               equ 1   ; FuncFlag in
+ISR_PROCESS             equ 2
+ISR_GET_NEXT            equ 3
+ISR_OURS                equ 0   ; FuncFlag out (after START)
+ISR_DONE                equ 0   ; FuncFlag out (after PROCESS / GET_NEXT)
+ISR_TRANSMIT            equ 2
+ISR_RECEIVE             equ 3
+
+; ZF=1 if ES:DI points at a "!PXE" structure
+chk_bangpxe:
+        mov ax, es
+        or ax, di
+        jz .no
+        cmp word [es:di], '!P'
+        jne .r
+        cmp word [es:di + 2], 'XE'
+.r:     ret
+.no:    or sp, sp               ; ZF=0
+        ret
+
+undi_init:
+        les di, [bangpxe]       ; the !PXE the ROM left on its stack
+        call chk_bangpxe
+        jz .bang
+        mov ax, 0x5650          ; else ask: INT 1Ah, AX=5650h -> ES:BX = PXENV+
+        int 0x1A
+        jc .none
+        cmp ax, 0x564E
+        jne .none
+        cmp word [es:bx], 'PX'
+        jne .none
+        push es
+        push bx
+        cmp word [es:bx + 6], 0x0201
+        jb .rm
+        les di, [es:bx + 0x28]  ; PXENV+ -> !PXE (PXE 2.1)
+        call chk_bangpxe
+        jnz .rm
+        add sp, 4
+        jmp .bang
+.rm:    pop bx                  ; PXE 2.0: PXENV+ real-mode entry point
+        pop es
+        mov ax, [es:bx + 0x0A]
+        mov [pxeentry], ax
+        mov ax, [es:bx + 0x0C]
+        mov [pxeentry + 2], ax
+        mov byte [pxesp], 0
+        jmp .api
+.bang:  mov ax, [es:di + 0x10]  ; !PXE EntryPointSP
+        mov [pxeentry], ax
+        mov ax, [es:di + 0x12]
+        mov [pxeentry + 2], ax
+        mov byte [pxesp], 1
+.api:   push ds
+        pop es
+        call clrpar             ; the ROM's UDP/TFTP is done with the card
+        mov ax, PXENV_UDP_CLOSE
+        call pxecall
+        call clrpar
+        mov ax, PXENV_UNDI_GET_INFORMATION
+        call pxecall
+        cmp word [upar], 0
+        jne .none
+        mov si, upar + 12       ; CurrentNodeAddress
+        mov di, mymac
+        movsw
+        movsw
+        movsw
+        mov al, [upar + 4]      ; IntNumber
+        mov [nicirq], al
+        call maskirq            ; we poll: keep the ROM's ISR out of the way
+        mov si, msg_irq         ; show IRQ and MAC
+        call puts
+        mov al, [nicirq]
+        call puthex
+        mov si, msg_mac
+        call puts
+        mov si, mymac
+        mov cx, 6
+.pm:    lodsb
+        call puthex
+        loop .pm
+        call clrpar             ; the ROM leaves UNDI as it likes after its
+        mov ax, PXENV_STOP_BASE ; TFTP: stop its base code and take UNDI
+        call pxecall            ; through close, shutdown, initialize, open
+        mov bx, 'C' + 256 * PXENV_UNDI_CLOSE
+        call ustep
+        mov bx, 'S' + 256 * PXENV_UNDI_SHUTDOWN
+        call ustep
+        mov bx, 'I' + 256 * PXENV_UNDI_INITIALIZE
+        call ustep
+        mov bx, 'O' + 256 * PXENV_UNDI_OPEN
+        call ustep
+        push ds
+        pop es
+        ret
+
+.none:  push ds
+        pop es
+        mov si, msg_nopxe
+        call puts
+        jmp fail
+
+ustep:  call clrpar             ; BH = opcode, BL = letter shown if it fails
+        mov byte [upar + 4], 3  ; (OPEN: PktFilter directed + broadcast)
+        mov al, bh
+        xor ah, ah
+        call pxecall
+        cmp word [upar], 0
+        je .r
+        mov al, ' '
+        call putc1
+        mov al, bl
+        call putc1
+        mov al, [upar]
+        call puthex
+.r:     ret
+
+maskirq:                        ; mask IRQ [nicirq] at the 8259s
+        mov cl, [nicirq]
+        cmp cl, 15
+        ja .x
+        mov ah, 1
+        cmp cl, 8
+        jae .s
+        shl ah, cl
+        in al, 0x21
+        or al, ah
+        out 0x21, al
+        ret
+.s:     sub cl, 8
+        shl ah, cl
+        in al, 0xA1
+        or al, ah
+        out 0xA1, al
+.x:     ret
+
+clrpar:                         ; zero the PXE parameter block
+        push es
+        push ds
+        pop es
+        mov di, upar
+        mov cx, 32
+        xor ax, ax
+        rep stosw
+        pop es
+        ret
+
+pxecall:                        ; AX = opcode, parameters in upar -> AX
+        pushf                   ; the caller's interrupt flag comes back
+        push bx
+        push cx
+        push dx
+        push si
+        push di
+        push bp
+        push es
+        push ds
+        cmp byte [pxesp], 1
+        jne .rm
+        push ds                 ; !PXE: segment, offset, opcode on the stack
+        mov bx, upar
+        push bx
+        push ax
+        call far [pxeentry]
+        add sp, 6
+        jmp .x
+.rm:    mov bx, ax              ; PXENV+: BX = opcode, ES:DI = parameters
+        push ds
+        pop es
+        mov di, upar
+        call far [pxeentry]
+.x:     pop ds
+        pop es
+        pop bp
+        pop di
+        pop si
+        pop dx
+        pop cx
+        pop bx
+        popf                    ; (some ROMs return with interrupts off)
+        ret
+
+; Run the UNDI interrupt service once: note a finished transmit, keep the
+; first received frame in EFB (rxready, rxlen).
+undi_service:
+        push bx
+        push cx
+        push si
+        push di
+        call clrpar
+        mov word [upar + 2], ISR_START
+        cli                     ; START runs with interrupts off
+        mov ax, PXENV_UNDI_ISR
+        call pxecall
+        sti
+        cmp word [upar + 2], ISR_OURS
+        jne .x
+        mov word [upar + 2], ISR_PROCESS
+        mov bx, 64              ; at most this many events per call
+.l:     mov ax, PXENV_UNDI_ISR
+        call pxecall
+        mov ax, [upar + 2]
+        cmp ax, ISR_DONE
+        je .x
+        cmp ax, ISR_TRANSMIT
+        jne .r
+        mov byte [txdone], 1
+        jmp .n
+.r:     cmp ax, ISR_RECEIVE
+        jne .n
+        cmp byte [rxready], 0
+        jne .n                  ; one frame at a time; tdfsd resends
+        mov cx, [upar + 4]      ; BufferLength
+        cmp cx, EFBMAX
+        jbe .c
+        mov cx, EFBMAX
+.c:     mov [rxlen], cx
+        push ds
+        pop es
+        mov di, EFB
+        push ds
+        lds si, [upar + 10]     ; Frame
+        rep movsb
+        pop ds
+        mov byte [rxready], 1
+.n:     mov word [upar + 2], ISR_GET_NEXT
+        dec bx
+        jnz .l
+.x:     push ds
+        pop es
+        pop di
+        pop si
+        pop cx
+        pop bx
+        ret
+
+send_frame:                     ; TXB (type, seq, payload), CX = its length
+        push ds
+        pop es
+        mov di, UTXB
+        mov si, peermac
+        movsw
+        movsw
+        movsw
+        mov si, mymac
+        movsw
+        movsw
+        movsw
+        mov ax, 0xB588          ; EtherType 0x88B5
+        stosw
+        mov ax, cx
+        sub ax, 2
+        stosw
+        mov si, TXB
+        rep movsb
+        mov cx, di
+        sub cx, UTXB
+        cmp cx, 60
+        jae .l
+        mov cx, UTXB + 60       ; pad to the Ethernet minimum
+        sub cx, di
+        xor al, al
+        rep stosb
+        mov cx, 60
+.l:     mov [tbd], cx           ; ImmedLength
+        mov word [tbd + 2], UTXB
+        mov [tbd + 4], ds
+        mov word [tbd + 6], 0   ; DataBlkCount
+        call clrpar             ; Protocol P_UNKNOWN, XmitFlag 0, DestAddr 0
+        mov word [upar + 8], tbd
+        mov [upar + 10], ds
+        mov byte [txdone], 0
+        mov ax, PXENV_UNDI_TRANSMIT
+        call pxecall
+        cmp word [upar], 0
+        je .ok
+        mov al, '!'             ; the transmit was refused: show its status
+        call putc1
+        mov al, [upar]
+        call puthex
+        mov al, ' '
+        call putc1
+.ok:    call ticks              ; let it go before UTXB is reused
+        mov bx, ax
+        mov dx, 2000            ; and never wait for ever
+.w:     call undi_service
+        cmp byte [txdone], 0
+        jne .d
+        dec dx
+        jz .d
+        call ticks
+        sub ax, bx
+        cmp ax, 3
+        jb .w
+.d:     ret
+
+recv_frame:                     ; -> RXB, CX = length (type, seq, payload); CF=1 timeout
+.get:   call ticks
+        sub ax, [deadline]
+        cmp ax, 18              ; about one second
+        jb .poll
+        call ticks
+        mov [deadline], ax
+        stc
+        ret
+.poll:  call undi_service
+        cmp byte [rxready], 0
+        je .get
+        mov byte [rxready], 0
+        mov cx, [rxlen]
+        cmp cx, 18
+        jb .get
+        cmp word [EFB + 12], 0xB588
+        jne .get
+        mov ax, [EFB + 14]
+        add ax, 18
+        cmp ax, cx
+        ja .get
+        cmp word [EFB + 14], 200 - 2
+        ja .get
+        push ds
+        pop es
+        call for_me             ; only frames sent to our own address
+        jne .get
+        mov si, EFB + 6         ; learn tdfsd's address
+        mov di, peermac
+        movsw
+        movsw
+        movsw
+        mov cx, [EFB + 14]
+        add cx, 2               ; type, seq, payload
+        mov si, EFB + 16
+        mov di, RXB
+        push cx
+        rep movsb
+        pop cx
+        clc
+        ret
+
 %endif
 
 %ifdef ETHER
@@ -980,6 +1439,11 @@ req_template:
 msg_hello: db 13, 10, "TurboDOS Ethernet boot", 0
 %elifdef VIRTIO
 msg_hello: db 13, 10, "TurboDOS virtio boot", 0
+%elifdef UNDI
+msg_hello: db 13, 10, "TurboDOS PXE UNDI boot", 0
+msg_nopxe: db 13, 10, "No PXE stack (boot this from a PXE ROM or iPXE)", 13, 10, 0
+msg_irq:   db 13, 10, "IRQ ", 0
+msg_mac:   db " MAC ", 0
 %else
 msg_hello: db 13, 10, "TurboDOS serial boot", 0
 %endif
@@ -1005,6 +1469,18 @@ txuso:    dw 0
 rxseen:   dw 0
 rxavl:    dw 0
 txavl:    dw 0
+%endif
+%ifdef UNDI
+pxenv:    dw 0, 0               ; PXENV+ (from the ROM)
+bangpxe:  dw 0, 0               ; !PXE (from the ROM)
+pxeentry: dw 0, 0               ; API entry: !PXE EntryPointSP or PXENV+ RM
+pxesp:    db 0                  ; 1 = stack calling convention (!PXE)
+nicirq:   db 0xFF               ; NIC IRQ from UNDI_GET_INFORMATION
+rxready:  db 0                  ; EFB holds a received frame
+txdone:   db 0                  ; the last transmit has completed
+rxlen:    dw 0
+upar:     times 64 db 0         ; parameter block for PXE calls
+tbd:      times 16 db 0         ; transmit buffer descriptor
 %endif
 txseq:    db 0
 lastrx:   db 0xFF

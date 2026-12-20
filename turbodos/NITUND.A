@@ -1,0 +1,82 @@
+;
+;	NITUND.A - hardware initialisation and clock tick for a TurboDOS
+;	slave on a PC that keeps the BIOS (and the PXE UNDI stack) in charge
+;	of the hardware: the PXE slave OSSLAVEU.
+;
+;	HDWNIT is called by SYSNIT at cold start with interrupts disabled.
+;	Unlike NITPC it leaves the 8254 at the BIOS's 18.2 Hz and the 8259
+;	masks as the BIOS set them (keyboard, the NIC's IRQ): UNDI drivers
+;	time their own work by the BIOS tick count at 0040:006C, so the BIOS
+;	timer interrupt must keep running. TICISR takes IRQ0, calls the
+;	BIOS's handler first (tick count, INT 1Ch, EOI), then does the
+;	TurboDOS tick: DLYTIC# every tick, RTCSEC# once a second, PCTICK
+;	for the drivers' timeouts (18.2 Hz), and leaves through ISRXIT# for
+;	time slicing. The second is counted as RTCIPC (Software 2000's IBM
+;	PC driver) does: 18 ticks, one tick less every 87.
+;
+	MODULE	"NITUND"
+;
+PIC1M	==	0x21			; master 8259 mask
+;
+	LOC	Data#
+;
+PCTICK::WORD	0			; free-running 18.2 Hz tick counter
+OLD8:	WORD	0,0			; the BIOS's IRQ0 handler
+TICACC:	BYTE	0			; ticks since the last correction
+TICCTR:	BYTE	0			; ticks in this second
+;
+	LOC	Code#
+;
+HDWNIT::
+	PUSH	ES
+	XOR	AX,AX
+	MOV	ES,AX			; ES = 0: interrupt vectors
+	MOV	BX,=0x20		; vector 8 (IRQ0)
+	ES MOV	AX,[BX]
+	MOV	OLD8,AX
+	ES MOV	AX,2[BX]
+	MOV	OLD8+2,AX
+	MOV	AX,&TICISR
+	ES MOV	[BX],AX
+	MOV	AX,CS
+	ES MOV	2[BX],AX
+	POP	ES
+	IN	AL,=PIC1M		; timer and keyboard on
+	AND	AL,=0xFC
+	OUT	=PIC1M,AL
+;
+	CALL	PCMNIT#			; memory size (below the UNDI stack)
+	CALL	CONNIT#			; screen and keyboard
+	CALL	CKTINA#			; circuit driver A (PXE UNDI)
+	RET
+;
+TICISR:
+	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	DS
+	CALL	GETSDS#			; DS = system data
+	PUSHF				; the BIOS handler: tick, INT 1Ch, EOI
+	BYTE	0xFF,0x1E		; CALL FAR [OLD8]
+	WORD	&OLD8
+	INC	PCTICK
+	INC	TICACC
+	CMP	TICACC,=87		; an extra tick accumulated?
+	JC	__1
+	MOV	TICACC,=0
+	DEC	TICCTR
+__1:	INC	TICCTR
+	CMP	TICCTR,=18		; one second?
+	JC	__2
+	MOV	TICCTR,=0
+	CALL	RTCSEC#			; (if RTCMGR is linked)
+__2:	CALL	DLYTIC#			; one dispatcher tick
+	POP	DS
+	POP	DX
+	POP	CX
+	POP	BX
+	POP	AX
+	JMP	ISRXIT#			; time slice
+;
+	END

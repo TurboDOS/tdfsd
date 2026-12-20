@@ -1,0 +1,36 @@
+;
+;	MSTUND.A - memory specification table for the PXE slave OSSLAVEU.
+;
+;	The boot loader puts the operating system at paragraph 0x0050. The
+;	PXE UNDI stack the system talks through sits at the top of base
+;	memory, and the boot ROM lowers the size INT 12h reports to keep it
+;	there, so PCMNIT (called from HDWNIT) ends the region at that size.
+;	By then TurboDOS has already moved the base up past its own code and
+;	data and shortened the length to match, so the new length is counted
+;	from the base the table holds now. The built-in 512 KB top applies
+;	until then.
+;
+	MODULE	"MSTUND"
+;
+	LOC	Data#
+;
+MEMTBL::BYTE	1			; one region
+	WORD	0x0050			; base (paragraph)
+	WORD	0x8000-0x0050		; length (paragraphs), set by PCMNIT
+;
+;	Sign-on text shown after the TurboDOS banner ('$' ends it).
+;
+USRSOM::BYTE	0x0D,0x0A,"PC slave over PXE UNDI, drives served by tdfsd$"
+;
+	LOC	Code#
+;
+PCMNIT::
+	INT	0x12			; AX = base memory in KB
+	MOV	CL,=6
+	SHL	AX,CL			; top paragraph
+	SUB	AX,MEMTBL+1		; less the region's base
+	JBE	__X			; (cannot happen: keep the default)
+	MOV	MEMTBL+3,AX
+__X:	RET
+;
+	END
