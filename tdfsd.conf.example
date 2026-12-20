@@ -24,8 +24,14 @@ drive B = /srv/tdos/B
 # (OSSLAVEV.SYS) systems. Each boot loader asks for its own suffix, so one
 # tdfsd serves all of them. Examples: docs/connecting.md
 #ether = udp:127.0.0.1:7011     # QEMU -netdev dgram (NE2000 or virtio-net)
+#ether = mcast:230.0.0.1:7011   # QEMU -netdev socket,mcast= (shared virtual hub)
 #ether = eth0                   # real NE2000 machines (needs CAP_NET_RAW)
-#mac = 02:00:54:44:46:53        # tdfsd's address on udp ports
+#mac = 02:00:54:44:46:53        # tdfsd's address on udp/mcast ports
+
+# Multiple tdfsd servers on one Ethernet segment:
+#controller = yes               # yes = segment controller (default), no = member
+#probe      = 3                 # controller startup HELLO probes (500 ms apart)
+#local_node = 0x0201            # member's second circuit for local TCP/serial links
 
 # Network addresses (docs/link-protocol.md, "Addressing"). Every machine is
 # on tdfsd's circuit; a driver that asks for a node gets the next free one.

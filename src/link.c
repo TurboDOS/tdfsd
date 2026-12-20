@@ -14,6 +14,17 @@
 
 static uint32_t my_boot_id;
 
+uint32_t link_boot_id(void)
+{
+    if (!my_boot_id) {
+        if (getrandom(&my_boot_id, sizeof(my_boot_id), 0) != sizeof(my_boot_id))
+            my_boot_id = (uint32_t)getpid() * 2654435761u;
+        if (!my_boot_id)
+            my_boot_id = 1;
+    }
+    return my_boot_id;
+}
+
 uint16_t crc16(const uint8_t *p, int n)
 {
     uint16_t crc = 0xFFFF;
@@ -112,14 +123,17 @@ static void send_data(struct link *lk, const struct txmsg *m)
    the boot id; older peers ignore the extra bytes. */
 static void send_hello(struct link *lk, uint8_t seq)
 {
+    uint32_t bid = link_boot_id();
+    uint16_t my_node = lk->is_uplink ? cfg.node : cfg.local_node;
+    uint8_t flags = lk->is_uplink ? LK_HF_SERVER : (LK_HF_SERVER | LK_HF_CTRL);
     uint8_t p[10];
     p[0] = LK_VERSION;
-    p[1] = 0;
-    p[2] = cfg.node & 0xFF;
-    p[3] = cfg.node >> 8;
-    memcpy(p + 4, &my_boot_id, 4);
-    p[8] = lk->node & 0xFF;
-    p[9] = lk->node >> 8;
+    p[1] = flags;
+    p[2] = my_node & 0xFF;
+    p[3] = my_node >> 8;
+    memcpy(p + 4, &bid, 4);
+    p[8] = lk->is_uplink ? 0 : (lk->node & 0xFF);
+    p[9] = lk->is_uplink ? 0 : (lk->node >> 8);
     send_frame(lk, FT_HELLO, seq, p, 10);
 }
 
@@ -147,12 +161,7 @@ void link_init(struct link *lk, int fd, int id, const char *peer)
     lk->last_rx_seq = -1;
     lk->ack_pending = -1;
     lk->peer_version = 1;
-    if (!my_boot_id) {
-        if (getrandom(&my_boot_id, sizeof(my_boot_id), 0) != sizeof(my_boot_id))
-            my_boot_id = (uint32_t)getpid() * 2654435761u;
-        if (!my_boot_id)
-            my_boot_id = 1;
-    }
+    (void)link_boot_id();
 }
 
 void link_free(struct link *lk)
@@ -316,12 +325,40 @@ static void frame_in(struct link *lk, uint64_t now)
         lk->peer_version = pl[0];
         lk->peer_flags = pl[1];
         lk->hello_ok = 1;
+        if (lk->is_uplink) {
+            if (plen >= 10) {
+                uint16_t got = pl[8] | (pl[9] << 8);
+                if (got == cfg.node)
+                    logmsg(1, "link %d: controller 0x%04X confirmed node 0x%04X", lk->id, node, got);
+                else if (got == 0)
+                    logmsg(0, "link %d: controller 0x%04X did not accept node 0x%04X (conflict?)", lk->id, node,
+                           cfg.node);
+            }
+            if (seq == 0)
+                send_hello(lk, 1);
+            break;
+        }
         uint16_t had = lk->node;
         node_hello(lk, pl[0], pl[1], node);
         /* answer, and tell the peer its node even when it did not ask for
            an answer (it answered our HELLO before it had a node) */
         if (seq == 0 || lk->node != had)
             send_hello(lk, 1);
+        break;
+    }
+    case FT_UNREACH: {
+        if (plen < 2)
+            return;
+        uint16_t lost = pl[0] | (pl[1] << 8);
+        logmsg(1, "link %d: node 0x%04X unreachable", lk->id, lost);
+        fs_node_reset(lk, lost);
+        if (lk->is_uplink) {
+            struct link *all[64];
+            int cnt = link_list(all, 64);
+            for (int i = 0; i < cnt; i++)
+                if (!all[i]->is_uplink && all[i]->node)
+                    link_send_unreach(all[i], lost);
+        }
         break;
     }
     case FT_PING:
@@ -417,6 +454,8 @@ void link_timer(struct link *lk, uint64_t now)
             lk->hello_ok = 0;
             lk->hello_at = now;
             link_reset(lk, "peer silent");
+            if (lk->is_uplink)
+                ether_uplink_reset(lk);
             lk->pings = 0;
             lk->ping_at = now + LK_IDLE_MS;
         } else {

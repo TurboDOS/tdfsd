@@ -56,7 +56,8 @@ static int norm_ident(const char *in, char *out, size_t n)
 
 static int on_circuit(uint16_t node)
 {
-    return (node >> 8) == (cfg.node >> 8) && (node & 0xFF) != 0 && node != cfg.node;
+    uint16_t base = cfg.local_node ? cfg.local_node : cfg.node;
+    return (node >> 8) == (base >> 8) && (node & 0xFF) != 0 && node != base;
 }
 
 /* peer = 0x0114 mac 02:00:12:6c:00:01 */
@@ -234,7 +235,7 @@ void node_release(struct link *lk)
     struct link *all[64];
     int n = link_list(all, 64);
     for (int i = 0; i < n; i++)
-        if (all[i] != lk && all[i]->node)
+        if (all[i] != lk && !all[i]->is_uplink && all[i]->node)
             link_send_unreach(all[i], node);
     save();
 }
@@ -263,10 +264,46 @@ static void no_service(struct link *lk, const uint8_t *q, int len, uint64_t now)
 int node_route(struct link *lk, uint8_t *q, int len, uint64_t now)
 {
     uint16_t did = q[M_DID] | q[M_DID + 1] << 8;
-    if (!lk->node || did == cfg.node || did == NODE_ANY || (did >> 8) != (cfg.node >> 8))
+    int reply = (q[M_FCD] & FCD_REPLY) != 0;
+
+    if (lk->is_uplink) {
+        if (did == cfg.node || (did & 0xFF) == 0 || did == cfg.local_node)
+            return 0;
+        if ((did >> 8) != (cfg.local_node >> 8))
+            return 0;
+        struct link *to = cfg.route ? link_by_node(did) : NULL;
+        if (!to || (!reply && (to->peer_flags & LK_HF_POLLED))) {
+            logmsg(1, "link %d: %s for local node 0x%04X: %s", lk->id, reply ? "reply dropped" : "request refused",
+                   did, !cfg.route ? "routing is off" : !to ? "no such node" : "node takes no requests");
+            if (!reply)
+                no_service(lk, q, len, now);
+            return 1;
+        }
+        logmsg(2, "link %d -> link %d: %s 0x%04X -> 0x%04X, %d bytes", lk->id, to->id, reply ? "reply" : "request",
+               q[M_SID] | q[M_SID + 1] << 8, did, len);
+        link_send_msg(to, q, len, now);
+        return 1;
+    }
+
+    /* Member's local TCP/serial link addressing the Ethernet segment's circuit */
+    if (!cfg.controller && (did >> 8) == (cfg.node >> 8) && (did & 0xFF) != 0 && did != cfg.node) {
+        struct link *up = cfg.route ? link_uplink() : NULL;
+        if (!up || !up->hello_ok) {
+            logmsg(1, "link %d: %s for segment node 0x%04X: %s", lk->id, reply ? "reply dropped" : "request refused",
+                   did, !cfg.route ? "routing is off" : "uplink down");
+            if (!reply)
+                no_service(lk, q, len, now);
+            return 1;
+        }
+        logmsg(2, "link %d -> uplink %d: %s 0x%04X -> 0x%04X, %d bytes", lk->id, up->id, reply ? "reply" : "request",
+               q[M_SID] | q[M_SID + 1] << 8, did, len);
+        link_send_msg(up, q, len, now);
+        return 1;
+    }
+
+    if (!lk->node || did == cfg.local_node || (did & 0xFF) == 0 || (did >> 8) != (cfg.local_node >> 8))
         return 0;
     struct link *to = cfg.route ? link_by_node(did) : NULL;
-    int reply = (q[M_FCD] & FCD_REPLY) != 0;
     if (!to || to == lk || (!reply && (to->peer_flags & LK_HF_POLLED))) {
         logmsg(1, "link %d: %s for node 0x%04X: %s", lk->id, reply ? "reply dropped" : "request refused", did,
                !cfg.route ? "routing is off" : !to ? "no such node" : "node takes no requests");
