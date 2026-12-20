@@ -32,7 +32,8 @@
 #define LK_HELLO_MS 1000
 #define LK_IDLE_MS 2000
 #define LK_MAXPINGS 3
-#define LK_TXQ 160 /* a 128-record read is queued at once */
+#define LK_TXQ 160 /* starting transmit queue: a 128-record read is queued at once */
+#define LK_TXQ_MAX 16384 /* the queue grows up to this: a load file streams every record */
 
 /* Ethernet transport (docs/link-protocol.md, "Ethernet"): the same frames
  * without stuffing and CRC, after a 14-byte header with this EtherType. */
@@ -132,7 +133,8 @@ struct link {
 
     /* transmit side */
     uint8_t txseq;
-    struct txmsg txq[LK_TXQ];
+    struct txmsg *txq;    /* ring of txq_cap messages, grown as needed */
+    int txq_cap;
     int txq_head, txq_count;
     int awaiting_ack;
     int sends;
