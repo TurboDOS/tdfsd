@@ -230,6 +230,31 @@ void fs_link_reset(struct link *lk)
             handle_close(&handles[i]);
 }
 
+void fs_node_reset(struct link *lk, uint16_t node)
+{
+    for (struct pend **pp = &pending; *pp;) {
+        struct pend *p = *pp;
+        uint16_t oid = p->msg[M_OID] | (p->msg[M_OID + 1] << 8);
+        if (p->lk == lk && oid == node) {
+            *pp = p->next;
+            free(p);
+        } else
+            pp = &(*pp)->next;
+    }
+    struct session *s = sessions, *n;
+    for (; s; s = n) {
+        n = s->next;
+        uint16_t oid = s->key[0] | (s->key[1] << 8);
+        if (s->link == lk->id && oid == node)
+            session_free(s);
+    }
+    for (int i = 0; i < NHANDLES; i++) {
+        uint16_t oid = handles[i].sess[0] | (handles[i].sess[1] << 8);
+        if (handles[i].used && handles[i].link == lk->id && oid == node)
+            handle_close(&handles[i]);
+    }
+}
+
 /* ---- names ------------------------------------------------------------- */
 
 static int valid_char(int c)

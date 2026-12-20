@@ -124,12 +124,14 @@ the circuit driver; the drivers send everything to tdfsd, and tdfsd delivers.
 
 ### How a machine gets its node
 
-The node is settled by HELLO. The flags byte has two bits:
+The node is settled by HELLO. The flags byte has four bits:
 
 | Bit | Name | Meaning |
 |-----|------|---------|
 | 0 | POLLED | see "Polled peers" |
 | 1 | ASSIGN | the peer has no node of its own and asks tdfsd for one |
+| 2 | SERVER | the sender is a tdfsd server, not a TurboDOS machine |
+| 3 | CTRL | the sender is (or probes as) the segment controller |
 
 * **ASSIGN set**: tdfsd gives the peer, in this order, the node a `peer`
   line in tdfsd.conf pins to its identity, the node it had before (the
@@ -218,21 +220,59 @@ dest (6) | source (6) | 88 B5 | length (2, little endian) | type | seq | payload
   exactly as above. Each Ethernet frame holds one link frame.
 * The TurboDOS side sends HELLO to the broadcast address until a frame from
   tdfsd arrives, and from then on sends to that frame's source address.
-  tdfsd never broadcasts: it answers each peer at the peer's own address.
+  A controller only broadcasts startup probes; it answers each peer at the
+  peer's own address. A member broadcasts HELLO until the controller answers,
+  and ignores broadcast frames from other machines.
   So the boot loader and the drivers take only frames addressed to their
   own MAC address, and ignore broadcasts. Otherwise one slave's broadcast
   HELLO would make another slave on the same segment take it for tdfsd.
 * tdfsd treats every source address (and, for UDP, every source socket
   address) as its own link, so several machines share one Ethernet port.
 
-tdfsd reaches the frames in one of two ways:
+tdfsd reaches the frames in one of three ways:
 
 * `ether = udp:HOST:PORT`: each Ethernet frame is one UDP datagram, which is
   what QEMU's `-netdev dgram` sends and expects. tdfsd's address is the `mac`
   setting (default `02:00:54:44:46:53`).
+* `ether = mcast:GROUP:PORT`: each Ethernet frame is one UDP multicast
+  datagram, matching QEMU's `-netdev socket,mcast=GROUP:PORT`. Multiple VMs
+  and multiple tdfsd instances on the same group share a virtual hub.
 * `ether = IFNAME`: an AF_PACKET socket on a real interface (needs
   CAP_NET_RAW), using the interface's own address. This is the path for a
   real PC with an NE2000-compatible card on the same Ethernet segment.
+
+### Multiple servers on one Ethernet segment
+
+More than one tdfsd may share an Ethernet segment (`mcast:` or `IFNAME`).
+Exactly one is the **controller** (`controller = yes`, the default); the
+others are **members** (`controller = no`).
+
+* **Controller startup probe:** Before serving any peers on a shared-medium
+  Ethernet port, a controller broadcasts `probe` (default 3) `HELLO seq 0`
+  frames with `SERVER|CTRL` set, 500 ms apart. If an active controller
+  answers (`HELLO seq 1` with `CTRL`), the new controller logs the conflict
+  and exits with status 1. If two controllers probe at the same time (or meet
+  after a partition heals), the lower MAC wins and the higher MAC exits.
+* **Controller runtime:** Once live, the controller answers `CTRL` probes
+  with `HELLO seq 1` (`SERVER|CTRL`) without creating a peer link or
+  assigning a node. It remains the sole authority for node assignment,
+  `nodefile`, boot-loader downloads, and switching messages between nodes.
+* **Member:** A member must configure a fixed `node` (not `0xXX00`). It
+  never answers broadcast HELLOs from slaves or boot loaders. Instead, it
+  maintains a single uplink link per Ethernet port: it broadcasts
+  `HELLO seq 0` with `SERVER` set (claiming its configured `node`), locks
+  onto the MAC of the answering controller (`CTRL` flag set), and serves its
+  drives to any machine whose `.PAR` addresses its node (routed through the
+  controller). When `UNREACH` arrives from the controller for a lost node,
+  the member drops file/print sessions owned by that node. If the controller
+  goes silent, the member drops uplink sessions and resumes broadcasting
+  HELLO.
+* **Member's second circuit:** If a member also serves local TCP or serial
+  links, those links live on a separate second circuit (`local_node`,
+  defaulting to the next circuit, e.g. `0x0201` when `node = 0x0102`), with
+  its own `assign` range and `nodefile`. Messages between local links route
+  within the second circuit; messages between the second circuit and the
+  Ethernet segment's circuit are forwarded over the uplink.
 
 The NE2000 slave can boot over the serial link (BOOTSER with suffix N) or
 over Ethernet (BOOTNE, the same loader built with `-DNE2K`), which sends the

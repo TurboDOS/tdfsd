@@ -27,6 +27,8 @@
 #define LK_ACKNOW 0x20 /* sender has more DATA queued: ACK at once */
 #define LK_HF_POLLED 0x01 /* HELLO flag: peer runs the link only during its own requests */
 #define LK_HF_ASSIGN 0x02 /* HELLO flag: peer asks tdfsd for a node */
+#define LK_HF_SERVER 0x04 /* HELLO flag: sender is a tdfsd server */
+#define LK_HF_CTRL 0x08   /* HELLO flag: sender is (or probes as) the segment controller */
 #define NODE_ANY 0x0100   /* placeholder address: "no node of my own" */
 #define LK_MAXFRAME 196   /* type + seq + payload + crc, unstuffed */
 #define LK_MAXMSG 184     /* largest TurboDOS message (MSGLEN 0xB8) */
@@ -99,7 +101,12 @@ struct config {
     char spooldir[1024];  /* finished print jobs; default <sysdir>/spool */
     char printer_cmd[16][1024]; /* command each job is piped into, "" = none */
     uint16_t assign_lo, assign_hi; /* nodes handed out on the fly */
+    int assign_set;       /* 1 if assign was set in config */
     int route;            /* 1: pass messages between machines */
+    int controller;       /* 1: segment controller (default), 0: member */
+    int probe;            /* controller startup HELLO probes (default 3) */
+    uint16_t local_node;  /* member's local circuit node; == node on controller */
+    int local_node_set;   /* 1 if local_node was set in config */
     char nodefile[1024];  /* where assigned nodes are remembered, "" = nowhere */
     int npin;             /* peer = NODE mac|tty ID: fixed nodes */
     struct {
@@ -131,6 +138,7 @@ struct link {
     int id;
     char peername[64];
     int is_tty;           /* a serial line (tty = ...) */
+    int is_uplink;        /* member's Ethernet uplink to the segment controller */
 
     /* network address (docs/link-protocol.md, "Addressing") */
     uint16_t node;        /* the peer's node, 0 = private link (not routed) */
@@ -180,6 +188,7 @@ struct link {
 
 /* link.c */
 uint16_t crc16(const uint8_t *p, int n);
+uint32_t link_boot_id(void);
 void link_init(struct link *lk, int fd, int id, const char *peer);
 void link_free(struct link *lk);
 void link_input(struct link *lk, const uint8_t *p, size_t n, uint64_t now);
@@ -211,12 +220,15 @@ int prt_queue_file(int queue, const char *path);
 int prt_despool(int printer, int dl, int dh, uint8_t *bl, uint8_t *bh);
 void fs_request(struct link *lk, uint8_t *msg, int len, uint64_t now);
 void fs_link_reset(struct link *lk);
+void fs_node_reset(struct link *lk, uint16_t node);
 
 /* tdfsd.c */
 uint64_t now_ms(void);
 void logmsg(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void trace_frame(struct link *lk, int dir, const uint8_t *f, int n);
 struct link *link_by_node(uint16_t node);
+struct link *link_uplink(void);
 int link_list(struct link **out, int max);
+void ether_uplink_reset(struct link *lk);
 
 #endif
