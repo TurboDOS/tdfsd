@@ -410,8 +410,7 @@ SEND:	PUSH	DI
 	POP	DI			; MSGLEN 0: TurboDOS says recovery
 	XOR	AL,AL			; is done; nothing to send
 	RET
-__G:	MOV	TXMSG,DI
-	MOV	CX,=150			; wait up to 3 s for the peer
+__G:	MOV	CX,=150			; wait up to 3 s for the peer
 __PU:	CMP	PEERUP,=0		; and for our node: NETREQ stamps
 	JZ	__PW			; it into every request
 	CMP	NODEOK,=0
@@ -427,6 +426,7 @@ __PW:	PUSH	CX
 __NG:	MOV	NODEOK,=0xFF		; no node given: stay a private link
 __UP:	MOV	BX,&TXMX
 	CALL	WAIT#
+	MOV	TXMSG,DI		; set only while holding TXMX
 	MOV	TRIES,=0
 __TX:	MOV	ACKED,=0
 	CALL	TXGET
