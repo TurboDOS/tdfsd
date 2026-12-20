@@ -99,6 +99,7 @@ TRIES:	BYTE	0
 TXMSG:	WORD	0			; message being sent
 TXSTRT:	WORD	0			; tick when the current send started
 TXBUSY:	BYTE	0			; 0xFF = the device is in use by a sender
+INPOLL:	BYTE	0			; 0xFF = running inside dispatcher POLL (never DELAY#)
 ACKP:	BYTE	0xFF			; ACK to send (seq), 0xFF = none
 ACKT:	WORD	0			; tick when ACKP was set
 ACKNW:	BYTE	0			; seq byte of the last DATA received
@@ -524,7 +525,9 @@ __RL:	PUSH	CX
 	JZ	__T
 	LOOP	__RL
 __T:	CALL	TIMERS
+	MOV	INPOLL,=0xFF
 	CALL	SNDCTL
+	MOV	INPOLL,=0
 	MOV	TXBUSY,=0
 	JMPS	__X
 __B:	POPF
@@ -826,11 +829,13 @@ __TW:	PUSH	ES
 	ADD	AX,TXAVL
 	CMP	AX,=TXN
 	JB	__TF
+	CMP	INPOLL,=0
+	JNZ	__TWN
 	PUSH	BX
 	MOV	BX,=0			; let the dispatcher (and QEMU) run
 	CALL	DELAY#
 	POP	BX
-	DEC	BX
+__TWN:	DEC	BX
 	JNZ	__TW
 __TF:	MOV	BX,TXAVL		; buffer and descriptor TXAVL mod TXN
 	AND	BX,=TXN-1
