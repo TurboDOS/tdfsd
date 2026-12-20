@@ -63,13 +63,26 @@ sysgen.sh, then run gates 2 and 3 on every transport that uses it.
 * **Nodes.** A driver whose `HELNOD` is 0x0100 asks tdfsd for a node and
   stores it in its `CKTAST` entry (SETNOD); otherwise it claims `HELNOD`.
   The slaves link NETSVC and USRSUP so other machines can call them with
-  T-function 41. See "Addressing" in docs/link-protocol.md.
+  T-function 41. See "Addressing" in docs/link-protocol.md. tdfsd is the
+  switch of its circuit: it serves messages for its own node and passes
+  the rest to the link that holds the destination node (or answers like
+  NETMGR's NOSVC). Peers that claim 0x0100 without ASSIGN (version 2
+  drivers, tpcnet) keep a private link, and tdfsd keys its sessions by link
+  as well as originator, so all of them can use 0x0100.
+* **One tdfsd per Ethernet segment.** Ethernet clients broadcast HELLO
+  until a server answers and use whichever server answered last, so a
+  second tdfsd on the segment would take clients from the first. tdfsd keeps one link per
+  source MAC (for UDP also per socket address), so every machine needs its
+  own MAC.
 * **Keep the three drivers in step.** `CKTSER`, `CKTNE2` and `CKTVIO` share
   the same frame logic: FRAMEIN, FDATA, FACK, FHELLO, TIMERS, SNDCTL, PIGGY
   and SEND. A protocol change goes into all three, and into `src/link.c`.
-  The Z80 port `CKTWBW.MAC` in the TurboDOS/RomWBW repository has the same
-  logic, so a protocol change goes there too. It is tested in SIMH (that
-  repository's `docs/simh-test.md`).
+  The Z80 ports `CKTWBW.MAC` (serial) and `CKTW55.MAC` (W5500 Ethernet) in
+  the TurboDOS/RomWBW repository have the same logic, so a protocol change
+  goes there too. CKTWBW is tested in SIMH (that repository's
+  `docs/simh-test.md`), CKTW55 in EmulatorKit. The DOS clients in
+  TurboDOS/tpcnet (`src/link.inc`) speak version 1 as polled peers: keep
+  tdfsd working with them.
 * **Boot loaders stay at protocol version 1.** They send plain ACKs and
   never set seq bits 5-7. tdfsd learns the peer's version from each HELLO.
 * **Keep the boot images stable.** `bootser.bin` (Q) and `bootserE.bin` must
@@ -124,3 +137,48 @@ sysgen.sh, then run gates 2 and 3 on every transport that uses it.
   are not ours to publish.
 * Update README.md, docs/link-protocol.md and docs/connecting.md when
   behaviour, the protocol or the commands change.
+
+## Related repositories
+
+All in the TurboDOS GitHub organisation:
+
+| Repository | What it is |
+|---|---|
+| [tdfsd](https://github.com/TurboDOS/tdfsd) | Linux file server: node 0x0101, the link protocol, the 8086 drivers (CKTSER, CKTNE2, CKTVIO) and boot loaders |
+| [RomWBW](https://github.com/TurboDOS/RomWBW) | Z80 TurboDOS 1.43 drivers for RomWBW boards (M80), incl. CKTWBW (serial) and CKTW55 (W5500) to tdfsd |
+| [tpcnet](https://github.com/TurboDOS/tpcnet) | DOS clients of tdfsd over a packet driver: TPCRDR (INT 2Fh redirector) and TURBOPC.DRV |
+| [emu2-cpm86-TurboDOS](https://github.com/TurboDOS/emu2-cpm86-TurboDOS) | CP/M-86 emulator with TurboDOS T-functions; runs TASM, TLINK, PACKAGE, and Z80 tools (M80, GEN) under TZ80.CMD |
+| [TurboDOS86](https://github.com/TurboDOS/TurboDOS86) | TurboDOS 8086 1.43 OS module sources (.A), verified against the shipped .O files |
+
+How they depend on each other:
+
+* The link protocol lives in tdfsd `docs/link-protocol.md`. A change to it
+  goes into `src/link.c`, the three 8086 drivers, CKTWBW and CKTW55 in
+  RomWBW, and `src/link.inc` in tpcnet (which still speaks version 1).
+* All TurboDOS system builds (8086 sysgen, Z80 M80/GEN) run under emu2 from
+  emu2-cpm86-TurboDOS. Use a build from its default branch `local/cpm86`:
+  older emus lack fixes the builds need (C-152 parse leaves DX at the end of
+  the name, needed for GEN options under TZ80).
+* The TurboDOS distribution itself (.O, .REL, .CMD, .COM, STDSLAVE.PKG) is
+  not in any of these repositories and must not be committed: it is not ours
+  to publish.
+
+## The lab (John's machine)
+
+`~/src/turbodos-lab` on nexus2 runs everything together: one tdfsd, three
+8086 slaves in QEMU (serial, NE2000, virtio-net), three Z80 RomWBW masters
+in SIMH, an SC126 (Z180, W5500) in EmulatorKit, and MS-DOS and FreeDOS PCs
+with TPCRDR or TurboDOS/PC. Its README.md is the reference.
+
+* `./lab up` / `./lab down` start and stop it, `./lab test` checks that
+  every machine answers and sees the shared drive, `./lab status`,
+  `./lab restart NAME`, `./lab log NAME`, `./lab build x86|z80|sc126|rom|tools`.
+  Settings are in `lab.conf`; `./lab down; ./lab up` after a change.
+* Its `tdfsd/`, `RomWBW/` and `emu2-cpm86-TurboDOS/` are clones of these
+  repositories, and `./lab build` builds from them. tpcnet is in `~/src/tpcnet`.
+* The lab machine cannot push to GitHub. Work done there comes back as a
+  git bundle (plus a PR description) in the project files; a cloud session
+  fetches the bundle, pushes the branch and opens the PR. Don't expect
+  `git push` to work on nexus2.
+* Consoles are telnet ports 2301-2303 (8086), 2311-2313 (Z80), 2321
+  (SC126), 2331 (dos-1); fdos-1 is VNC only.
