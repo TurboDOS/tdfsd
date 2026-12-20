@@ -239,8 +239,27 @@ void node_release(struct link *lk)
     save();
 }
 
+/* A request nobody can serve gets the reply TurboDOS itself gives when a
+   machine has no NETSVC (NETMGR NOSVC): the request sent back as a reply
+   from the node it was for, continuation bit clear, AL = 0xFF.  A reply
+   is never lost in a race the way a crash report could be: NETMGR keeps a
+   reply that arrives before the requester waits for it. */
+static void no_service(struct link *lk, const uint8_t *q, int len, uint64_t now)
+{
+    uint8_t r[LK_MAXMSG];
+    memcpy(r, q, len);
+    r[M_DID] = q[M_SID];
+    r[M_DID + 1] = q[M_SID + 1];
+    r[M_SID] = q[M_DID];
+    r[M_SID + 1] = q[M_DID + 1];
+    r[M_FCD] = (uint8_t)((q[M_FCD] & ~FCD_CONT) | FCD_REPLY);
+    if (len > M_AL)
+        r[M_AL] = 0xFF;
+    link_send_msg(lk, r, len, now);
+}
+
 /* Pass a message to another machine.  Returns 1 if the message was not
-   for tdfsd (passed on or answered with UNREACH), 0 to serve it here. */
+   for tdfsd (passed on, or answered as undeliverable), 0 to serve it here. */
 int node_route(struct link *lk, uint8_t *q, int len, uint64_t now)
 {
     uint16_t did = q[M_DID] | q[M_DID + 1] << 8;
@@ -249,9 +268,10 @@ int node_route(struct link *lk, uint8_t *q, int len, uint64_t now)
     struct link *to = cfg.route ? link_by_node(did) : NULL;
     int reply = (q[M_FCD] & FCD_REPLY) != 0;
     if (!to || to == lk || (!reply && (to->peer_flags & LK_HF_POLLED))) {
-        logmsg(1, "link %d: %s for node 0x%04X: %s", lk->id, reply ? "reply" : "request", did,
+        logmsg(1, "link %d: %s for node 0x%04X: %s", lk->id, reply ? "reply dropped" : "request refused", did,
                !cfg.route ? "routing is off" : !to ? "no such node" : "node takes no requests");
-        link_send_unreach(lk, did);
+        if (!reply)
+            no_service(lk, q, len, now);
         return 1;
     }
     logmsg(2, "link %d -> link %d: %s 0x%04X -> 0x%04X, %d bytes", lk->id, to->id, reply ? "reply" : "request",

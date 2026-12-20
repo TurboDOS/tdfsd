@@ -188,11 +188,19 @@ class RouteTest(unittest.TestCase):
         finally:
             a.close()
 
+    def assert_no_service(self, r, frm, to):
+        """The reply NETMGR gives without NETSVC: from the node asked, AL = FF."""
+        did, pid, sid = struct.unpack("<HBH", r[1:6])
+        self.assertEqual((did, sid), (to, frm))
+        self.assertTrue(r[10] & 0x80)
+        self.assertEqual(r[11], 0xFF)
+
     def test_unknown_node(self):
         a = Machine(self.srv.port)
         try:
-            a.send_msg(tfunc(41, did=0x0150, sid=a.assigned))
-            self.assertEqual(a.expect_unreach(), 0x0150)
+            r = a.request(tfunc(41, did=0x0150, sid=a.assigned))
+            self.assert_no_service(r, 0x0150, a.assigned)
+            self.assertEqual(a.unreach, [])
         finally:
             a.close()
 
@@ -224,8 +232,7 @@ class RouteTest(unittest.TestCase):
         b.close()
         try:
             self.assertEqual(a.expect_unreach(), gone)
-            a.send_msg(tfunc(41, did=gone, sid=a.assigned))
-            self.assertEqual(a.expect_unreach(), gone)
+            self.assert_no_service(a.request(tfunc(41, did=gone, sid=a.assigned)), gone, a.assigned)
         finally:
             a.close()
 
@@ -233,8 +240,8 @@ class RouteTest(unittest.TestCase):
         a = Machine(self.srv.port)
         pc = Machine(self.srv.port, flags=P.HF_POLLED)
         try:
-            a.send_msg(tfunc(41, did=pc.assigned, sid=a.assigned))
-            self.assertEqual(a.expect_unreach(), pc.assigned)
+            r = a.request(tfunc(41, did=pc.assigned, sid=a.assigned))
+            self.assertEqual(r[11], 0xFF)
         finally:
             a.close()
             pc.close()
@@ -246,8 +253,8 @@ class NoRouteTest(unittest.TestCase):
         try:
             a = Machine(srv.port)
             b = Machine(srv.port)
-            a.send_msg(tfunc(41, did=b.assigned, sid=a.assigned))
-            self.assertEqual(a.expect_unreach(), b.assigned)
+            r = a.request(tfunc(41, did=b.assigned, sid=a.assigned))
+            self.assertEqual(r[11], 0xFF)
             self.assertIsNone(b.recv_msg(timeout=0.5))
             a.close()
             b.close()

@@ -31,7 +31,7 @@ carried unchanged.
 | 0x03 | HELLO | 0 = please answer, 1 = answer | version (1 byte, 3; boot loaders send 1), flags (1 byte), node address (2 bytes, little endian), boot id (4 bytes); from version 3 tdfsd adds the peer's node (2 bytes, see "Addressing") |
 | 0x04 | PING  | 0 | none |
 | 0x05 | PONG  | 0 | none |
-| 0x06 | UNREACH | 0 | node address (2 bytes): tdfsd cannot deliver to this node, or it has gone. Version 3 only |
+| 0x06 | UNREACH | 0 | node address (2 bytes): that machine has gone. Version 3 only |
 
 Unknown types are ignored.
 
@@ -164,15 +164,18 @@ A message on a link with a node goes by its MSGDID:
   CH = -2, remote drives, printers, queues). The DATA frame is acknowledged
   on the incoming link once it is queued.
 * No live link with that node, a request for a polled peer (which never
-  serves requests), or `route = tdfsd-only` in tdfsd.conf: tdfsd answers
-  with UNREACH carrying that node. The driver then reports the node as
-  crashed (A = -1, DE/DX = the node), and the waiting request ends with a
-  network error instead of hanging.
+  serves requests), or `route = tdfsd-only` in tdfsd.conf: tdfsd answers a
+  request with the reply TurboDOS gives itself when a machine has no NETSVC
+  (NETMGR `NOSVC`): the request sent back as a reply from the node it was
+  for, with the continuation bit clear and AL = 0xFF. A reply for such a
+  node is dropped. A reply cannot race the requester the way a crash report
+  could: NETMGR keeps a reply that arrives before anyone waits for it.
 
 When a link with a node goes away (disconnect, restart, silence), tdfsd
-sends UNREACH for that node to every other version 3 peer with a node, so
-TurboDOS on each machine cleans up after the crashed processor. UNREACH is
-not acknowledged.
+sends UNREACH for that node to every other version 3 peer with a node. The
+driver reports that node as crashed (A = -1, DE/DX = the node), so TurboDOS
+on each machine ends requests still waiting on it and cleans up after it.
+UNREACH is not acknowledged.
 
 tdfsd keys its own sessions by link as well as by originator, so private
 links may all keep using `0x0100`.

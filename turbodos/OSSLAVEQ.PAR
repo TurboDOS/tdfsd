@@ -3,7 +3,8 @@ AUTUSR = 0x80		; no logon, user 0, privileged
 SRHDRV = 0xFF		; search the system drive for commands
 OSMLEN = (0x0400)	; 16K dynamic memory
 NMBCKT = 1
-CKTAST = (0x0100),(CKTDRA)	; we are circuit 1, node 0
+CKTAST = (0x0100),(CKTDRA)	; circuit 1; the driver puts the node
+				; tdfsd assigns here (HELNOD = 0x0100)
 DEFDID = (0x0101)	; tdfsd
 DSKAST = 0x80,(0x0101)	; A: = tdfsd A
 	 0x81,(0x0101)	; B: = tdfsd B
@@ -53,3 +54,4 @@ QUEAST = 0x80,(0x0101)	; A: = tdfsd A
 	 0x8D,(0x0101)	; N: = tdfsd N
 	 0x8E,(0x0101)	; O: = tdfsd O
 	 0x8F,(0x0101)	; P: = tdfsd P
+NMBSVC = 2		; server processes for requests from other machines

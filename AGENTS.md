@@ -49,6 +49,7 @@ The QEMU gates need `qemu-system-i386` and the TurboDOS .CMD files:
 python3 tests/qemu_gate.py CMDDIR [--ne2k|--eboot|--virtio|--vboot]
 python3 tests/qemu_gate3.py TOOLDIR [--ne2k|--eboot|--virtio|--vboot]
 python3 tests/qemu_gate4.py CMDDIR
+python3 tests/qemu_gate5.py TOOLDIR [--ne2k|--virtio]
 python3 tests/qemu_smoke.py build/tdosboot.img SYSDIR --restart
 ```
 
@@ -59,6 +60,10 @@ sysgen.sh, then run gates 2 and 3 on every transport that uses it.
 
 ## Rules and gotchas
 
+* **Nodes.** A driver whose `HELNOD` is 0x0100 asks tdfsd for a node and
+  stores it in its `CKTAST` entry (SETNOD); otherwise it claims `HELNOD`.
+  The slaves link NETSVC and USRSUP so other machines can call them with
+  T-function 41. See "Addressing" in docs/link-protocol.md.
 * **Keep the three drivers in step.** `CKTSER`, `CKTNE2` and `CKTVIO` share
   the same frame logic: FRAMEIN, FDATA, FACK, FHELLO, TIMERS, SNDCTL, PIGGY
   and SEND. A protocol change goes into all three, and into `src/link.c`.

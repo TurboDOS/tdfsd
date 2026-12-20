@@ -1,0 +1,39 @@
+;
+;	T41ECHO.A - a sample user module for USRSUP (T-function 41), used by
+;	tests/qemu_gate5.py to check that one machine can call another.
+;	It registers one function under the name "ECHO". The function
+;	returns AL = 0x41, BX = this machine's node, DX = the caller's DX
+;	inverted, and puts the node in the first word of the record.
+;
+;	Add it to a slave .GEN after USRSUP: T41ECHO
+;
+	MODULE	"T41ECHO"
+;
+	LOC	Data#
+;
+ENAME:	BYTE	"ECHO    "		; 8-byte module name for USRSUP
+;
+	LOC	Code#
+;
+;	USRINA: called by USRNIT at start-up. AL = number of functions,
+;	BX = address of the module name.
+;
+USRIN_::
+	MOV	AL,=1
+	MOV	BX,&ENAME
+	RET
+;
+;	USRFCA: BL = function (0), ES:CX = 128-byte record, DX = caller DX
+;
+USRFC_::
+	PUSH	DI
+	MOV	DI,CX
+	MOV	AX,HELNOD#		; the circuit driver knows our node
+	ES MOV	[DI],AX
+	POP	DI
+	NOT	DX
+	MOV	BX,HELNOD#
+	MOV	AL,=0x41
+	RET
+;
+	END

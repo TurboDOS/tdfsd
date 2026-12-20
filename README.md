@@ -173,8 +173,10 @@ letter to another machine's local disk (`DSKAST` entry `8A,(0121)`), print
 on its printers, use its queues, or call its `USRFCN` with T-function 41
 and CH = -2. The machine that serves needs NETSVC in its system. The
 details, and the `assign`, `peer`, `nodefile` and `route` settings, are in
-[docs/link-protocol.md](docs/link-protocol.md) under "Addressing". Older
-drivers keep a private link, as before.
+[docs/link-protocol.md](docs/link-protocol.md) under "Addressing". The slaves include NETSVC and USRSUP for this;
+`turbodos/T41ECHO.A` is a sample USRSUP module, and `tests/qemu_gate5.py`
+has two slaves call each other with it. Older drivers keep a private link,
+as before.
 
 ### Known limits
 
@@ -192,7 +194,7 @@ drivers keep a private link, as before.
 | `boot/bootser.asm` | boot loader (NASM) |
 | `turbodos/` | TASM sources of the PC modules (`CKTSER` serial, `CKTNE2` NE2000, `CKTVIO` virtio-net), `OSSLAVEQ` / `N` / `V` `.GEN` / `.PAR` |
 | `scripts/` | `build-boot.sh`, `sysgen.sh`, `run-qemu.sh` |
-| `tests/` | `test_link.py` (protocol), `test_fs.py` (file functions), `test_ether.py` (Ethernet transport, UDP and raw on `lo`), `peer.py` (Python requester), `qemu_smoke.py` (boot and restart), `qemu_gate.py` (phase 2 commands in QEMU), `qemu_gate3.py` (build in the slave, two slaves and a lock), `qemu_gate4.py` (printing, serial line), `randtest.asm` / `locktest.asm` / `lsttest.asm` (test programs, built with `build-cmd.sh`) |
+| `tests/` | `test_link.py` (protocol), `test_fs.py` (file functions), `test_ether.py` (Ethernet transport, UDP and raw on `lo`), `peer.py` (Python requester), `qemu_smoke.py` (boot and restart), `qemu_gate.py` (phase 2 commands in QEMU), `qemu_gate3.py` (build in the slave, two slaves and a lock), `qemu_gate4.py` (printing, serial line), `qemu_gate5.py` (two slaves call each other with T-function 41), `test_route.py` (nodes and routing), `randtest.asm` / `locktest.asm` / `lsttest.asm` / `t41call.asm` (test programs, built with `build-cmd.sh`) |
 | `docs/link-protocol.md` | link protocol |
 | `AGENTS.md` | notes for coding agents (CLAUDE.md imports it) |
 | `docs/connecting.md` | how to connect a slave: serial, NE2000, virtio-net (configs and QEMU commands) |
