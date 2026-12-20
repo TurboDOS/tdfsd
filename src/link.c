@@ -142,6 +142,9 @@ void link_free(struct link *lk)
         fclose(lk->dl);
     free(lk->obuf);
     lk->obuf = NULL;
+    free(lk->txq);
+    lk->txq = NULL;
+    lk->txq_cap = lk->txq_count = lk->txq_head = 0;
 }
 
 void link_start(struct link *lk, uint64_t now)
@@ -162,17 +165,37 @@ static void tx_kick(struct link *lk, uint64_t now)
     lk->retry_at = now + LK_RETRY_MS;
 }
 
+/* Make room in the transmit queue.  A load file streams the whole file at
+   once (up to 512 records for a Z80 program, more for an 8086 one), so a
+   fixed queue would drop the end of a large program. */
+static int txq_grow(struct link *lk)
+{
+    int cap = lk->txq_cap ? lk->txq_cap * 2 : LK_TXQ;
+    if (cap > LK_TXQ_MAX)
+        return -1;
+    struct txmsg *q = malloc(sizeof(*q) * cap);
+    if (!q)
+        return -1;
+    for (int i = 0; i < lk->txq_count; i++)
+        q[i] = lk->txq[(lk->txq_head + i) % lk->txq_cap];
+    free(lk->txq);
+    lk->txq = q;
+    lk->txq_cap = cap;
+    lk->txq_head = 0;
+    return 0;
+}
+
 int link_send_msg(struct link *lk, const uint8_t *msg, int len, uint64_t now)
 {
     if (len < M_HDRLEN || len > LK_MAXMSG) {
         logmsg(0, "link %d: refusing to send message of length %d", lk->id, len);
         return -1;
     }
-    if (lk->txq_count == LK_TXQ) {
+    if (lk->txq_count == lk->txq_cap && txq_grow(lk) < 0) {
         logmsg(0, "link %d: transmit queue full, message dropped", lk->id);
         return -1;
     }
-    struct txmsg *m = &lk->txq[(lk->txq_head + lk->txq_count) % LK_TXQ];
+    struct txmsg *m = &lk->txq[(lk->txq_head + lk->txq_count) % lk->txq_cap];
     m->len = (uint8_t)len;
     memcpy(m->data, msg, len);
     lk->txq_count++;
@@ -197,7 +220,7 @@ static void got_ack(struct link *lk, int seq, uint64_t now)
     if (lk->awaiting_ack && seq == lk->txseq) {
         lk->awaiting_ack = 0;
         lk->txseq ^= 1;
-        lk->txq_head = (lk->txq_head + 1) % LK_TXQ;
+        lk->txq_head = (lk->txq_head + 1) % lk->txq_cap;
         lk->txq_count--;
         tx_kick(lk, now);
     }
@@ -353,7 +376,7 @@ void link_timer(struct link *lk, uint64_t now)
             logmsg(0, "link %d: no ACK after %d sends, message dropped", lk->id, lk->sends);
             lk->awaiting_ack = 0;
             lk->txseq ^= 1;
-            lk->txq_head = (lk->txq_head + 1) % LK_TXQ;
+            lk->txq_head = (lk->txq_head + 1) % lk->txq_cap;
             lk->txq_count--;
             tx_kick(lk, now);
         } else {

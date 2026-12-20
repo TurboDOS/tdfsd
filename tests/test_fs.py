@@ -414,6 +414,21 @@ class FsTest(unittest.TestCase):
         self.assertEqual(got[:len(data)], data)
         self.assertEqual(len(got), 4 * 128)
 
+    def test_load_large_file(self):
+        # More records than the starting transmit queue (160): none may be dropped
+        data = bytes((i * 7) & 0xFF for i in range(400 * 128))
+        self.host("BIG.COM", data)
+        body = bytearray([0, 15, 0, 0, 0, 0, 0, 0x20]) + fcb("BIG.COM")
+        self.p.send_msg(P.message(fcd=0x68, body=body))
+        got = b""
+        while True:
+            r = self.p.recv_msg()
+            if not r[10] & 0x04:
+                break
+            got += r[M_REC:M_REC + 128]
+        self.assertEqual(r[M_AL], 0)
+        self.assertEqual(got, data)
+
     def test_t_functions(self):
         r = self.p.request(tfn(19, dl=0))
         self.assertEqual(r[M_AL], 0x84)
