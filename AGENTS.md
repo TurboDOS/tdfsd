@@ -69,9 +69,13 @@ sysgen.sh, then run gates 2 and 3 on every transport that uses it.
   NETMGR's NOSVC). Peers that claim 0x0100 without ASSIGN (version 2
   drivers, tpcnet) keep a private link, and tdfsd keys its sessions by link
   as well as originator, so all of them can use 0x0100.
-* **One tdfsd per Ethernet segment.** Ethernet clients broadcast HELLO
-  until a server answers and use whichever server answered last, so a
-  second tdfsd on the segment would take clients from the first. tdfsd keeps one link per
+* **One controller per Ethernet segment.** Several tdfsd may share a
+  segment, but exactly one is the controller (`controller = yes`, the
+  default): it answers slaves and boot loaders, assigns nodes and switches
+  messages. The others are members (`controller = no`, fixed `node`) that
+  reach the slaves through the controller. A second controller exits after
+  its startup probe. See "Multiple servers on one Ethernet segment" in
+  docs/link-protocol.md and `tests/test_multi.py`. tdfsd keeps one link per
   source MAC (for UDP also per socket address), so every machine needs its
   own MAC.
 * **Keep the three drivers in step.** `CKTSER`, `CKTNE2` and `CKTVIO` share
@@ -176,9 +180,8 @@ with TPCRDR or TurboDOS/PC. Its README.md is the reference.
   Settings are in `lab.conf`; `./lab down; ./lab up` after a change.
 * Its `tdfsd/`, `RomWBW/` and `emu2-cpm86-TurboDOS/` are clones of these
   repositories, and `./lab build` builds from them. tpcnet is in `~/src/tpcnet`.
-* The lab machine cannot push to GitHub. Work done there comes back as a
-  git bundle (plus a PR description) in the project files; a cloud session
-  fetches the bundle, pushes the branch and opens the PR. Don't expect
-  `git push` to work on nexus2.
+* nexus2 can push to GitHub: `gh` is signed in as John and is git's
+  credential helper for github.com. Push a branch and open the PR from
+  there; git bundles are no longer needed.
 * Consoles are telnet ports 2301-2303 (8086), 2311-2313 (Z80), 2321
   (SC126), 2331 (dos-1); fdos-1 is VNC only.
