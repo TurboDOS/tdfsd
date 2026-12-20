@@ -77,6 +77,7 @@ void msg_link_reset(struct link *lk, const char *why)
         logmsg(1, "link %d: download abandoned (%s)", lk->id, why);
     }
     fs_link_reset(lk);
+    node_release(lk);
     logmsg(1, "link %d: sessions dropped (%s)", lk->id, why);
 }
 
@@ -151,6 +152,8 @@ static void download(struct link *lk, uint8_t *q, uint64_t now)
 
 void msg_receive(struct link *lk, uint8_t *q, int len, uint64_t now)
 {
+    if (node_route(lk, q, len, now))
+        return;
     if (q[M_FCD] & FCD_REPLY) {
         logmsg(1, "link %d: unexpected reply message ignored", lk->id);
         return;

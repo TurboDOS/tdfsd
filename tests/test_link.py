@@ -66,8 +66,8 @@ class TdfsdTest(unittest.TestCase):
     def test_hello_payload(self):
         q = P.Peer(self.port)
         t, seq, pl = q.expect(P.HELLO)
-        ver, flags, node, boot = struct.unpack("<BBHI", pl)
-        self.assertEqual((ver, node), (2, 0x0101))
+        ver, flags, node, boot, yours = struct.unpack("<BBHIH", pl)
+        self.assertEqual((ver, node, yours), (3, 0x0101, 0))
         # without an answer the server repeats its HELLO about once a second
         t, seq, pl2 = q.expect(P.HELLO, timeout=2.0)
         self.assertEqual(pl, pl2)

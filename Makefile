@@ -1,7 +1,7 @@
 CC ?= cc
 CFLAGS ?= -O2 -g -Wall -Wextra -Wno-unused-parameter -std=gnu11
 
-OBJS = src/tdfsd.o src/link.o src/msg.o src/fs.o src/prt.o
+OBJS = src/tdfsd.o src/link.o src/msg.o src/fs.o src/prt.o src/node.o
 
 tdfsd: $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS)
@@ -13,6 +13,7 @@ test: tdfsd
 	python3 tests/test_link.py
 	python3 tests/test_fs.py
 	python3 tests/test_ether.py
+	python3 tests/test_route.py
 
 clean:
 	rm -f tdfsd src/*.o

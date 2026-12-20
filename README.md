@@ -163,6 +163,19 @@ until `PRINTER` assigns one. The de-spool mode (suspend, begin over,
 terminate) is stored and reported but has nothing to act on, because a job
 is handed to Linux as soon as it is queued.
 
+### Machines talking to each other
+
+Every machine tdfsd serves is on one TurboDOS circuit, and tdfsd is its
+switch. A driver at protocol version 3 asks tdfsd for a node in its HELLO
+(or claims one it was built with), and a message whose MSGDID names another
+machine is passed to that machine unchanged. So a machine can map a drive
+letter to another machine's local disk (`DSKAST` entry `8A,(0121)`), print
+on its printers, use its queues, or call its `USRFCN` with T-function 41
+and CH = -2. The machine that serves needs NETSVC in its system. The
+details, and the `assign`, `peer`, `nodefile` and `route` settings, are in
+[docs/link-protocol.md](docs/link-protocol.md) under "Addressing". Older
+drivers keep a private link, as before.
+
 ### Known limits
 
 * DIR prints the year 2026 as `<6`: the 1986 DIR only expects 19xx dates.

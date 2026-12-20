@@ -194,6 +194,10 @@ static int open_tty(int n)
  *   mac = 02:00:54:44:46:53       (tdfsd's address on udp ports)
  *   spooldir = /srv/tdos/spool    (finished print jobs)
  *   printer A = lpr -P office     (optional: pipe each job of printer A)
+ *   assign = 0x0120-0x01FE        (nodes handed out on the fly)
+ *   peer = 0x0114 mac 02:00:12:6c:00:01  (a fixed node; also "tty /dev/ttyS0")
+ *   nodefile = /var/lib/tdfsd/nodes  (remembers the nodes handed out)
+ *   route = allow                 (or tdfsd-only: no messages between machines)
  */
 static void read_config(const char *path, int must_exist)
 {
@@ -255,6 +259,31 @@ static void read_config(const char *path, int must_exist)
             }
             for (int i = 0; i < 6; i++)
                 cfg.mac[i] = (uint8_t)m[i];
+        } else if (!strcasecmp(k, "assign")) {
+            unsigned lo, hi;
+            if (sscanf(v, "%i - %i", (int *)&lo, (int *)&hi) != 2 || (lo >> 8) != (cfg.node >> 8) ||
+                (hi >> 8) != (lo >> 8) || hi < lo) {
+                fprintf(stderr, "%s:%d: assign = FIRST-LAST, on tdfsd's circuit\n", path, ln);
+                exit(2);
+            }
+            cfg.assign_lo = (uint16_t)lo;
+            cfg.assign_hi = (uint16_t)hi;
+        } else if (!strcasecmp(k, "peer")) {
+            if (node_parse_pin(v)) {
+                fprintf(stderr, "%s:%d: peer = NODE mac XX:XX:XX:XX:XX:XX | tty PATH\n", path, ln);
+                exit(2);
+            }
+        } else if (!strcasecmp(k, "nodefile"))
+            snprintf(cfg.nodefile, sizeof(cfg.nodefile), "%s", v);
+        else if (!strcasecmp(k, "route")) {
+            if (!strcasecmp(v, "allow"))
+                cfg.route = 1;
+            else if (!strcasecmp(v, "tdfsd-only"))
+                cfg.route = 0;
+            else {
+                fprintf(stderr, "%s:%d: route = allow | tdfsd-only\n", path, ln);
+                exit(2);
+            }
         } else if (!strcasecmp(k, "spooldir"))
             snprintf(cfg.spooldir, sizeof(cfg.spooldir), "%s", v);
         else if (!strncasecmp(k, "printer", 7)) {
@@ -451,6 +480,25 @@ static void ether_input(int n, uint64_t now)
     }
 }
 
+struct link *link_by_node(uint16_t node)
+{
+    if (!node)
+        return NULL;
+    for (int i = 0; i < MAXLINKS; i++)
+        if (links[i] && links[i]->node == node)
+            return links[i];
+    return NULL;
+}
+
+int link_list(struct link **out, int max)
+{
+    int n = 0;
+    for (int i = 0; i < MAXLINKS && n < max; i++)
+        if (links[i])
+            out[n++] = links[i];
+    return n;
+}
+
 static void close_link(int i, const char *why)
 {
     struct link *lk = links[i];
@@ -495,6 +543,9 @@ int main(int argc, char **argv)
     snprintf(cfg.listen_host, sizeof(cfg.listen_host), "127.0.0.1");
     cfg.listen_port = 7010;
     cfg.node = 0x0101;
+    cfg.assign_lo = 0x0120;
+    cfg.assign_hi = 0x01FE;
+    cfg.route = 1;
     memcpy(cfg.mac, (const uint8_t[]){0x02, 0x00, 0x54, 0x44, 0x46, 0x53}, 6);
     cfg.suffix = 'Q';
     snprintf(cfg.sysdir, sizeof(cfg.sysdir), ".");
@@ -537,6 +588,7 @@ int main(int argc, char **argv)
         set_listen(listen_arg);
     if (sysdir_arg)
         snprintf(cfg.sysdir, sizeof(cfg.sysdir), "%s", sysdir_arg);
+    node_load();
 
     for (int i = 0; i < nttys; i++) {
         char dev[256];
@@ -604,6 +656,7 @@ int main(int argc, char **argv)
             tty_failed[t] = 0;
             struct link *lk = calloc(1, sizeof(*lk));
             link_init(lk, fd, next_link_id++, cfg.tty[t].path);
+            lk->is_tty = 1;
             links[slot] = lk;
             link_tty[slot] = t + 1;
             tty_link[t] = slot + 1;

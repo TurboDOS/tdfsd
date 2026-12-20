@@ -1,4 +1,4 @@
-# tdfsd link protocol, version 2
+# tdfsd link protocol, version 3
 
 The link carries TurboDOS network messages between one TurboDOS machine
 (a QEMU PC, a 16550 UART) and the Linux server `tdfsd` (a TCP socket). It
@@ -28,9 +28,10 @@ carried unchanged.
 |------|-------|-----|---------|
 | 0x01 | DATA  | bit 0: 0 or 1, alternating per direction; bits 7, 6, 5: see "ACK carried in DATA" | One TurboDOS message: the 11-byte header and body, exactly MSGLEN bytes (at most 184) |
 | 0x02 | ACK   | seq of the DATA frame being acknowledged | none |
-| 0x03 | HELLO | 0 = please answer, 1 = answer | version (1 byte, 2; boot loaders send 1), flags (1 byte, 0), node address (2 bytes, little endian), boot id (4 bytes) |
+| 0x03 | HELLO | 0 = please answer, 1 = answer | version (1 byte, 3; boot loaders send 1), flags (1 byte), node address (2 bytes, little endian), boot id (4 bytes); from version 3 tdfsd adds the peer's node (2 bytes, see "Addressing") |
 | 0x04 | PING  | 0 | none |
 | 0x05 | PONG  | 0 | none |
+| 0x06 | UNREACH | 0 | node address (2 bytes): tdfsd cannot deliver to this node, or it has gone. Version 3 only |
 
 Unknown types are ignored.
 
@@ -115,11 +116,66 @@ reply.
 
 ## Addressing
 
-The link is point-to-point, so neither side routes on MSGDID. By default the
-TurboDOS machine is network address `0x0100` (circuit 1, node 0) and tdfsd is
-`0x0101`. Several QEMU machines may connect to one tdfsd; each TCP connection
-is its own link, and tdfsd keys its sessions by connection as well as by
-originator, so they may all use the same addresses.
+Every machine tdfsd serves is on one TurboDOS circuit: the high byte of
+tdfsd's own address (`node`, default `0x0101`, so circuit 01). tdfsd is the
+switch of that circuit. TurboDOS itself routes only by circuit (NETMGR looks
+the MSGDID high byte up in `CKTAST`) and leaves delivery to the right node to
+the circuit driver; the drivers send everything to tdfsd, and tdfsd delivers.
+
+### How a machine gets its node
+
+The node is settled by HELLO. The flags byte has two bits:
+
+| Bit | Name | Meaning |
+|-----|------|---------|
+| 0 | POLLED | see "Polled peers" |
+| 1 | ASSIGN | the peer has no node of its own and asks tdfsd for one |
+
+* **ASSIGN set**: tdfsd gives the peer, in this order, the node a `peer`
+  line in tdfsd.conf pins to its identity, the node it had before (the
+  `nodefile`), or the lowest free node in the `assign` range (default
+  `0x0120-0x01FE`). The identity is the MAC address for Ethernet and the
+  device path for a serial line. A TCP peer has none, so it just gets the
+  next free node. Nodes handed out are written to `nodefile`, if one is
+  set, so a machine gets its node back after a reboot or a tdfsd restart.
+* **ASSIGN clear and a node other than `0x0100`**: the peer claims that
+  node (a master whose `.PAR` sets it, or a serial slave whose driver has
+  its node patched in). tdfsd accepts it unless another link holds it; then
+  it logs the conflict and the link stays private.
+* **ASSIGN clear and node `0x0100`**: a version 2 driver. The link stays
+  private, exactly as before: every message on it is for tdfsd, whatever
+  its MSGDID, and no other machine can reach it.
+
+From version 3, tdfsd's HELLO carries two more bytes after the boot id: the
+node it has settled for this peer, 0 while there is none or the link is
+private. tdfsd sends a HELLO with seq 1 whenever that node changes, also when
+the peer's HELLO did not ask for an answer. The driver stores the node in its
+own `CKTAST` entry before it lets NETREQ send a request: NETREQ stamps that
+address into MSGSID and MSGOID, and the reply mailbox is keyed on it.
+
+### Routing
+
+A message on a link with a node goes by its MSGDID:
+
+* tdfsd's own node, `0x0100`, or another circuit: tdfsd serves it, as
+  before.
+* Another node on the circuit with a live link: tdfsd passes the message to
+  that link unchanged, requests and replies alike (T-function 41 with
+  CH = -2, remote drives, printers, queues). The DATA frame is acknowledged
+  on the incoming link once it is queued.
+* No live link with that node, a request for a polled peer (which never
+  serves requests), or `route = tdfsd-only` in tdfsd.conf: tdfsd answers
+  with UNREACH carrying that node. The driver then reports the node as
+  crashed (A = -1, DE/DX = the node), and the waiting request ends with a
+  network error instead of hanging.
+
+When a link with a node goes away (disconnect, restart, silence), tdfsd
+sends UNREACH for that node to every other version 3 peer with a node, so
+TurboDOS on each machine cleans up after the crashed processor. UNREACH is
+not acknowledged.
+
+tdfsd keys its own sessions by link as well as by originator, so private
+links may all keep using `0x0100`.
 
 ## Slave download
 
