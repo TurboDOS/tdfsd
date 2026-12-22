@@ -16,6 +16,9 @@
  * The directory is synthesized with 2K blocks and 16-bit block numbers, so
  * EXM=0 and each directory entry is one 16K logical extent.  That keeps FCB
  * extent arithmetic and directory listings consistent.
+ *
+ * FIFO files (attribute f1) work as in FFOMGR: record 0 is the header, the
+ * rest a ring of records.  The header in the file is the only state.
  */
 #include "tdfsd.h"
 
@@ -80,6 +83,7 @@ struct handle {
     uint8_t acc, deny, mode;
     int wlock;    /* permissive: this open has written */
     int all_lock; /* C42 all-inclusive lock */
+    int fifo;     /* attribute f1: C20/C21 take and append records */
     struct lock *locks;
     int nlocks, caplocks;
     dev_t dev;
@@ -198,14 +202,15 @@ static struct session *session_get(struct link *lk, const uint8_t *q, int create
     return s;
 }
 
-static int locks_released;
+/* a lock was released or a FIFO changed: retry the requests that wait */
+static int wake_pending;
 
 static void handle_close(struct handle *h)
 {
     if (!h->used)
         return;
     if (h->nlocks || h->all_lock || h->deny || h->wlock)
-        locks_released = 1;
+        wake_pending = 1;
     close(h->fd);
     free(h->locks);
     h->locks = NULL;
@@ -250,8 +255,50 @@ static void close_own(const char *path, int link, const uint8_t *key)
     }
 }
 
+/* Requests that wait: for a lock (COMPAT "suspend" flag), or for a FIFO in
+ * suspend mode to have a record or room */
+struct pend {
+    struct pend *next;
+    struct link *lk;
+    int len;
+    uint8_t msg[LK_MAXMSG];
+};
+static struct pend *pending;
+
+static int pend_of(const struct pend *p, int link, const uint8_t *key)
+{
+    return p->lk->id == link && !memcmp(p->msg + M_OID, key, 2) && p->msg[M_OPR] == key[2] && p->msg[M_LVL] == key[3];
+}
+
+static int pend_add(struct link *lk, const uint8_t *msg, int len)
+{
+    struct pend *p = calloc(1, sizeof(*p)), **pp = &pending;
+    if (!p)
+        return 0;
+    p->lk = lk;
+    p->len = len;
+    memcpy(p->msg, msg, (size_t)len);
+    while (*pp)
+        pp = &(*pp)->next;
+    *pp = p;
+    return 1;
+}
+
+static void pend_drop(int link, const uint8_t *key)
+{
+    for (struct pend **pp = &pending; *pp;) {
+        struct pend *p = *pp;
+        if (pend_of(p, link, key)) {
+            *pp = p->next;
+            free(p);
+        } else
+            pp = &p->next;
+    }
+}
+
 static void session_free(struct session *s)
 {
+    pend_drop(s->link, s->key);
     prt_session_end(s->link, s->key);
     for (int i = 0; i < NHANDLES; i++)
         if (handles[i].used && handles[i].link == s->link && !memcmp(handles[i].sess, s->key, 5))
@@ -264,15 +311,6 @@ static void session_free(struct session *s)
     free(s->found);
     free(s);
 }
-
-/* Lock requests that wait (COMPAT "suspend" flag) until a lock is released */
-struct pend {
-    struct pend *next;
-    struct link *lk;
-    int len;
-    uint8_t msg[LK_MAXMSG];
-};
-static struct pend *pending;
 
 void fs_link_reset(struct link *lk)
 {
@@ -780,6 +818,12 @@ static struct handle *handle_new(struct link *lk, struct session *s, const char 
     n.ino = st.st_ino;
     n.drv = drv;
     n.user = user;
+    n.fifo = (attr_get(path) & A_F1) != 0;
+    if (n.fifo) { /* always shared: a reader that waits must not keep writers out */
+        n.acc = n.writable ? ACC_R | ACC_W : ACC_R;
+        n.deny = 0;
+        n.mode = 0;
+    }
     n.link = lk->id;
     if (s)
         memcpy(n.sess, s->key, 5);
@@ -885,6 +929,88 @@ static int rec_write(struct handle *h, uint32_t rec, const uint8_t *buf)
     return 0;
 }
 
+/* ---- FIFO files ----------------------------------------------------------- */
+
+/* Header, record 0 (Programmer's Guide, FIFO Files): type (0 = RAM), mode
+ * (0 = error code, FF = suspend), then the words maximum size, current size,
+ * last record read and last record written.  A RAM FIFO holds at most 127
+ * records, as in TurboDOS, but is kept in the file like a disk FIFO. */
+struct fifo {
+    uint8_t b[10];
+    unsigned max, cur, rd, wr;
+};
+
+#define FIFO_WAIT 0x100 /* not a return code: the request has to wait */
+
+static int fifo_load(struct handle *h, struct fifo *f)
+{
+    if (pread(h->fd, f->b, sizeof(f->b), 0) != (ssize_t)sizeof(f->b))
+        return -1;
+    f->max = f->b[2] | f->b[3] << 8;
+    f->cur = f->b[4] | f->b[5] << 8;
+    f->rd = f->b[6] | f->b[7] << 8;
+    f->wr = f->b[8] | f->b[9] << 8;
+    if (f->b[0] == 0 && f->max > 127)
+        f->max = 127;
+    return f->cur > f->max ? -1 : 0;
+}
+
+static int fifo_store(struct handle *h, struct fifo *f)
+{
+    if (f->cur == 0) /* empty: start over */
+        f->rd = f->wr = 0;
+    unsigned v[3] = {f->cur, f->rd, f->wr};
+    for (int i = 0; i < 3; i++) {
+        f->b[4 + 2 * i] = v[i] & 0xFF;
+        f->b[5 + 2 * i] = v[i] >> 8;
+    }
+    if (pwrite(h->fd, f->b, sizeof(f->b), 0) != (ssize_t)sizeof(f->b)) {
+        logmsg(0, "%s: FIFO header write failed: %s", h->path, strerror(errno));
+        return -1;
+    }
+    wake_pending = 1;
+    return 0;
+}
+
+/* C20 on a FIFO: take the oldest record.  NOWAIT: interface attribute f5. */
+static int fifo_read(struct handle *h, uint8_t *buf, int nowait)
+{
+    struct fifo f;
+    if (!h->writable || fifo_load(h, &f))
+        return 0xFF;
+    if (f.cur == 0)
+        return f.b[1] && !nowait ? FIFO_WAIT : 1;
+    f.rd = f.rd >= f.max ? 1 : f.rd + 1;
+    if (rec_read(h, f.rd, buf)) {
+        logmsg(0, "%s: FIFO record %u is missing", h->path, f.rd);
+        return 0xFF;
+    }
+    f.cur--;
+    return fifo_store(h, &f) ? 0xFF : 0;
+}
+
+/* C21 on a FIFO: append a record. */
+static int fifo_write(struct handle *h, const uint8_t *buf, int nowait)
+{
+    struct fifo f;
+    if (!h->writable)
+        return 2;
+    if (fifo_load(h, &f))
+        return 0xFF;
+    if (f.cur >= f.max)
+        return f.b[1] && !nowait ? FIFO_WAIT : 2;
+    f.wr = f.wr >= f.max ? 1 : f.wr + 1;
+    if (pwrite(h->fd, buf, 128, (off_t)f.wr * 128) != 128) {
+        logmsg(0, "%s: write failed: %s", h->path, strerror(errno));
+        return 2;
+    }
+    f.cur++;
+    if (fifo_store(h, &f))
+        return 2;
+    clear_archive(h);
+    return 0;
+}
+
 /* ---- request context ------------------------------------------------------ */
 
 struct rq {
@@ -897,6 +1023,7 @@ struct rq {
     int drv;      /* remote drive of the FCB, -1 if none */
     int user;
     int fn;
+    int load; /* T15: the open and reads of a file load */
 };
 
 static int drive_ok(int drv)
@@ -963,6 +1090,11 @@ static int c_open(struct rq *q)
     struct handle *h = handle_new(q->lk, q->s, path, q->drv, guser, mode, 1);
     if (!h)
         return 0xFF;
+    struct fifo ff;
+    if (h->fifo && (q->load || fifo_load(h, &ff))) { /* bad header, or a program load */
+        handle_close(h);
+        return 0xFF;
+    }
     uint8_t last = 0;
     uint32_t nrec = handle_nrec(h, &last);
     if (nrec == 0)
@@ -1009,8 +1141,8 @@ static int c_make(struct rq *q)
     if (!name11_to_host(fcb + 1, name) || user_dir(q->drv, q->user, q->cwd, dir, sizeof(dir)))
         return 0xFF;
     char tmp[PATH_MAX];
-    if (find_file(q->drv, q->user, q->cwd, fcb + 1, tmp, sizeof(tmp)) == 0)
-        return 0xFF; /* exists */
+    if (find_file(q->drv, q->user, q->cwd, fcb + 1, tmp, sizeof(tmp)) == 0) /* exists */
+        return q->fn == 22 && (attr_get(tmp) & A_F1) ? c_open(q) : 0xFF;
     if (q->user)
         mkdir(dir, 0777);
     snprintf(path, sizeof(path), "%s/%s", dir, name);
@@ -1189,6 +1321,8 @@ static int c_readseq(struct rq *q)
     struct handle *h = fcb_handle(q->lk, q->s, fcb, q->drv, q->user, q->cwd);
     if (!h)
         return 0xFF;
+    if (h->fifo)
+        return fifo_read(h, q->rec, fcb[5] & 0x80);
     uint32_t nrec = handle_nrec(h, NULL);
     uint32_t rec = fcb_seqpos(fcb);
     if (rec >= nrec || rec >= MAXREC) {
@@ -1211,6 +1345,8 @@ static int c_writeseq(struct rq *q)
     struct handle *h = fcb_handle(q->lk, q->s, fcb, q->drv, q->user, q->cwd);
     if (!h)
         return 0xFF;
+    if (h->fifo)
+        return fifo_write(h, q->rec, fcb[5] & 0x80);
     uint32_t rec = fcb_seqpos(fcb);
     if (rec >= MAXREC)
         return 1;
@@ -1260,6 +1396,8 @@ static int c_writerand(struct rq *q)
     int rc = rec_write(h, rec, q->rec);
     if (rc)
         return rc;
+    if (h->fifo) /* perhaps the header */
+        wake_pending = 1;
     fcb_set_pos(fcb, rec, handle_nrec(h, NULL));
     return 0;
 }
@@ -1287,7 +1425,7 @@ static int c_lock(struct rq *q, int unlock)
     if (rec == 0xFFFFFF) { /* all-inclusive lock */
         if (unlock) {
             if (h->all_lock)
-                locks_released = 1;
+                wake_pending = 1;
             h->all_lock = 0;
             return 0;
         }
@@ -1312,7 +1450,7 @@ static int c_lock(struct rq *q, int unlock)
                 k++;
                 continue;
             }
-            locks_released = 1;
+            wake_pending = 1;
             if (ls < a && le > b) { /* split */
                 l->len = a - ls;
                 lock_add(h, b, le - b, 0);
@@ -1355,7 +1493,7 @@ static int t_region(struct rq *q, int unlock)
         for (int k = 0; k < h->nlocks; k++)
             if (h->locks[k].bytes && h->locks[k].start == off && h->locks[k].len == len) {
                 h->locks[k] = h->locks[--h->nlocks];
-                locks_released = 1;
+                wake_pending = 1;
                 return 0;
             }
         return 0xFF;
@@ -2203,15 +2341,15 @@ static void fs_request1(struct link *lk, uint8_t *msg, int len, uint64_t now);
 
 void fs_request(struct link *lk, uint8_t *msg, int len, uint64_t now)
 {
-    locks_released = 0;
+    wake_pending = 0;
     fs_request1(lk, msg, len, now);
-    while (locks_released && pending) {
-        locks_released = 0;
+    while (wake_pending && pending) {
+        wake_pending = 0;
         struct pend *p = pending;
         pending = NULL;
         while (p) {
             struct pend *n = p->next;
-            logmsg(2, "link %d: retrying a waiting lock request", p->lk->id);
+            logmsg(2, "link %d: retrying a waiting request", p->lk->id);
             fs_request1(p->lk, p->msg, p->len, now);
             free(p);
             p = n;
@@ -2258,6 +2396,22 @@ static void fs_request1(struct link *lk, uint8_t *msg, int len, uint64_t now)
         return;
     }
 
+    /* A requester that waits sends nothing but the rest of a multi-record
+     * write, which has to wait too.  Anything else means that it gave up. */
+    uint8_t key[5] = {msg[M_OID], msg[M_OID + 1], msg[M_OPR], msg[M_LVL], 0};
+    const struct pend *last = NULL;
+    for (const struct pend *p = pending; p; p = p->next)
+        if (pend_of(p, lk->id, key))
+            last = p;
+    if (last && !tfn && fn == 21 && last->msg[M_CL] == 21 && (last->msg[M_FCD] & FCD_CONT)) {
+        pend_add(lk, msg, len);
+        return;
+    }
+    if (last) {
+        logmsg(1, "link %d: a waiting request was given up", lk->id);
+        pend_drop(lk->id, key);
+    }
+
     q.s = session_get(lk, msg, 1);
     if (!q.s) {
         r[M_AL] = 0xFF;
@@ -2270,6 +2424,7 @@ static void fs_request1(struct link *lk, uint8_t *msg, int len, uint64_t now)
         if (fn == 15) { /* load file: stream every record, then a final reply */
             r[M_FCB + F_EX] = 0;
             q.fn = 15;
+            q.load = 1;
             int al = c_open(&q);
             int nrec = 0;
             if (al == 0) {
@@ -2317,6 +2472,12 @@ static void fs_request1(struct link *lk, uint8_t *msg, int len, uint64_t now)
             return;
         }
         int al = run_cfn(&q);
+        if (al == FIFO_WAIT) {
+            log_req(lk, msg, tfn, fn, 2, " (waiting for room in the FIFO)");
+            if (pend_add(lk, msg, len))
+                return;
+            al = 2;
+        }
         r[M_AL] = (uint8_t)al;
         r[M_BL] = (uint8_t)al;
         r[M_BH] = 0;
@@ -2343,6 +2504,17 @@ static void fs_request1(struct link *lk, uint8_t *msg, int len, uint64_t now)
         int al = 0, done = 0;
         for (int i = 0; i < count; i++) {
             al = run_cfn(&q);
+            if (al == FIFO_WAIT) { /* wait for the records still to come */
+                uint8_t m[LK_MAXMSG];
+                memcpy(m, msg, (size_t)len);
+                memcpy(m + M_FCB, r + M_FCB, 37);
+                memcpy(m + M_FCB + F_R0, rr, 3);
+                m[M_CH] = (uint8_t)(count - 1 - i);
+                log_req(lk, msg, tfn, fn, 1, " (waiting for a FIFO record)");
+                if (pend_add(lk, m, len))
+                    return;
+                al = 1;
+            }
             r[M_AL] = (uint8_t)al;
             r[M_BL] = (uint8_t)al;
             r[M_BH] = 0;
@@ -2372,14 +2544,7 @@ static void fs_request1(struct link *lk, uint8_t *msg, int len, uint64_t now)
 
     int al = run_cfn(&q);
     if (fn == 42 && al == 8 && (msg[M_FCB + F_COMPAT] & 0x40)) {
-        struct pend *p = calloc(1, sizeof(*p)), **pp = &pending;
-        if (p) { /* suspend: answer when the lock can be had */
-            p->lk = lk;
-            p->len = len;
-            memcpy(p->msg, msg, (size_t)len);
-            while (*pp)
-                pp = &(*pp)->next;
-            *pp = p;
+        if (pend_add(lk, msg, len)) { /* suspend: answer when the lock can be had */
             log_req(lk, msg, tfn, fn, al, " (waiting for the lock)");
             return;
         }

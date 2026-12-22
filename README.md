@@ -48,6 +48,12 @@ with Ethernet boot) are done.
   return the exact byte length. Delete, rename and set-attributes refuse a
   file another process has open. T0 (process end) and a lost link release
   that process's files and locks.
+* FIFO files (attribute f1), disk and RAM type, as the `FIFO` command makes
+  them: C20 takes the oldest record and C21 appends one, first in, first
+  out across all machines. With the suspend mode a read from an empty FIFO
+  or a write to a full one waits; f5 in the FCB, or a FIFO without suspend
+  mode, gives return code 1 or 2 instead. So `SEND`, `RECEIVE`, `BATCH` and
+  `DO` on a FIFO work on tdfsd drives. See "FIFO files" below.
 * BOOTSER: a floppy boot loader that downloads `OSSLAVEQ.SYS` over COM2.
 * TurboDOS modules for a QEMU PC: `CKTSER` (circuit driver), `CONPC`
   (console on COM1), `NITPC` (init and 50 Hz tick), `MSTPC` (memory table
@@ -86,6 +92,22 @@ with Ethernet boot) are done.
   disk can hold).
 * Open files are tracked by a token tdfsd stores in the FCB allocation map.
   After a tdfsd restart an old token reopens the file by name.
+
+### FIFO files
+
+The FIFO is an ordinary host file: record 0 is the TurboDOS header (type,
+mode, sizes, last record read and written), the rest a ring of records.
+tdfsd updates the header with every read and write, so a FIFO and its
+records survive a tdfsd restart. Differences from a TurboDOS master:
+
+* A RAM FIFO has the same 127-record limit, but its records are kept in the
+  file and are not lost when the last user closes it.
+* A FIFO is always opened shared, whatever the open mode, so a reader that
+  waits doesn't keep writers out ("FIFO file not found" in `SEND`).
+* A FIFO can't be loaded as a program (T15), and one without a valid header
+  can't be opened.
+
+As on TurboDOS, `DELETE` skips FIFOs: clear the attribute first (`SET NAME.TYP ;-F`).
 
 ### NE2000 (Ethernet) transport
 
