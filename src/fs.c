@@ -514,10 +514,25 @@ static int find_file(int drv, int user, const char *cwd, const uint8_t *n11, cha
 
 /* As find_file, plus global files (t2) under user 0. *guser gets the user
  * the file was found under. */
+/* .CMD, .386 or .EXE: what the command line searches for (attribute bits masked) */
+static int is_program(const uint8_t *n11)
+{
+    char t[4];
+    for (int i = 0; i < 3; i++)
+        t[i] = (char)toupper(n11[8 + i] & 0x7F);
+    t[3] = 0;
+    return !strcmp(t, "CMD") || !strcmp(t, "386") || !strcmp(t, "EXE");
+}
+
 static int find_open(int drv, int user, const char *cwd, const uint8_t *n11, char *path, size_t plen, int *guser)
 {
     *guser = user;
     if (find_file(drv, user, cwd, n11, path, plen) == 0)
+        return 0;
+    /* A: root fallback for programs while in a subdirectory (like FATMGR's
+     * DOOPNC): commands such as DIR.CMD stay reachable after CD/TPC3. */
+    if (user == 0 && drv == 0 && cwd && cwd[0] && is_program(n11) &&
+        find_file(drv, 0, "", n11, path, plen) == 0)
         return 0;
     if (user != 0 && find_file(drv, 0, "", n11, path, plen) == 0 && (attr_get(path) & A_T2)) {
         *guser = 0;
