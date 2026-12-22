@@ -553,6 +553,155 @@ class FsTest(unittest.TestCase):
         self.call(16, fb, opr=2)
         self.assertEqual(self.call(15, fcb("SUS.DAT"), opr=3)[0], 0)
 
+    # ---- FIFO files ---------------------------------------------------
+
+    def fifo(self, name, disk=1, suspend=0, size=3):
+        """Make a FIFO the way FIFO.CMD does: header record, then attribute f1."""
+        path = os.path.join(self.a, name)
+        if os.path.exists(path):
+            os.remove(path)
+        if not xattrs_ok(self.a):
+            self.skipTest("no user xattrs here")
+        al, f, _ = self.call(22, fcb(name))
+        self.assertEqual(al, 0)
+        hdr = struct.pack("<BBHHHH", 0xFF * disk, 0xFF * suspend, size, 0, 0, 0)
+        self.assertEqual(self.call(34, f, rec=hdr)[0], 0)
+        self.assertEqual(self.call(16, f)[0], 0)
+        self.assertEqual(self.call(30, fcb(name, attrs=(1,)))[0], 0)
+        return path
+
+    def fifo_open(self, name, opr=1):
+        al, f, _ = self.call(15, fcb(name), opr=opr)
+        self.assertEqual(al, 0)
+        self.assertTrue(f[1] & 0x80)  # DO and SEND look for f1 here
+        return f
+
+    def header(self, path):
+        with open(path, "rb") as g:
+            return struct.unpack("<BBHHHH", g.read(10))
+
+    def t0(self, opr):
+        r = self.p.request(P.message(fcd=0, body=bytearray([0, 0, 0, 0, 0, 0, 0, 0x20]), opr=opr))
+        self.assertEqual(r[M_AL], 0)
+
+    def test_fifo_order_wrap_and_codes(self):
+        path = self.fifo("RING.DO")
+        w, r = self.fifo_open("RING.DO", 1), self.fifo_open("RING.DO", 2)
+        self.assertEqual(self.call(20, r, opr=2)[0], 1)  # empty
+        for n in range(3):
+            self.assertEqual(self.call(21, w, rec=b"job%d" % n)[0], 0)
+        self.assertEqual(self.call(21, w, rec=b"no")[0], 2)  # full
+        self.assertEqual(self.header(path)[2:], (3, 3, 0, 3))
+        al, f, m = self.call(20, r, opr=2)
+        self.assertEqual((al, m[M_REC:M_REC + 4]), (0, b"job0"))
+        self.assertEqual(f, r)  # a FIFO does not move the FCB
+        self.assertEqual(self.call(21, w, rec=b"job3")[0], 0)  # goes to record 1
+        self.assertEqual(self.header(path)[2:], (3, 3, 1, 1))
+        got = [self.call(20, r, opr=2)[2][M_REC:M_REC + 4] for _ in range(3)]
+        self.assertEqual(got, [b"job1", b"job2", b"job3"])
+        self.assertEqual(self.header(path)[2:], (3, 0, 0, 0))
+        self.assertEqual(self.call(20, r, opr=2)[0], 1)
+        # random access sees the file itself: record 0 is the header
+        self.assertEqual(self.call(33, r, opr=2)[2][M_REC:M_REC + 4], b"\xff\0\3\0")
+
+    def test_fifo_open_make_delete_load(self):
+        path = self.fifo("KEEP.DO")
+        w = self.fifo_open("KEEP.DO", 1)
+        self.assertEqual(self.call(21, w, rec=b"stays")[0], 0)
+        al, f, _ = self.call(22, fcb("KEEP.DO"), opr=2)  # make opens it
+        self.assertEqual(al, 0)
+        self.assertEqual(self.header(path)[3], 1)
+        self.call(16, w)
+        self.call(16, f, opr=2)
+        self.call(19, fcb("KEEP.DO"))  # delete skips FIFOs
+        self.assertTrue(os.path.exists(path))
+        body = bytearray([0, 15, 0, 0, 0, 0, 0, 0x20]) + fcb("KEEP.DO")
+        self.assertEqual(self.p.request(P.message(fcd=0x28, body=body))[M_AL], 0xFF)  # T15 load
+        self.assertEqual(self.header(path)[3], 1)
+        # a file with f1 but no header is not opened
+        self.host("nohdr.do", b"")
+        self.assertEqual(self.call(30, fcb("NOHDR.DO", attrs=(1,)))[0], 0)
+        self.assertEqual(self.call(15, fcb("NOHDR.DO"))[0], 0xFF)
+
+    def test_fifo_ram_type_holds_127(self):
+        path = self.fifo("RAM.DO", disk=0, size=500)
+        w = self.fifo_open("RAM.DO")
+        for n in range(127):
+            self.assertEqual(self.call(21, w, rec=b"%d" % n)[0], 0)
+        self.assertEqual(self.call(21, w)[0], 2)
+        self.assertEqual(self.header(path)[2:], (500, 127, 0, 127))
+
+    def test_fifo_reader_waits(self):
+        self.fifo("WAIT.DO", suspend=1)
+        w = self.fifo_open("WAIT.DO", 1)
+        r2, r3 = self.fifo_open("WAIT.DO", 2), self.fifo_open("WAIT.DO", 3)
+        now = bytearray(r2)
+        now[5] |= 0x80  # f5: do not wait
+        self.assertEqual(self.call(20, now, opr=2)[0], 1)
+        self.p.send_msg(cfn(20, r2, opr=2))
+        self.p.send_msg(cfn(20, r3, opr=3))
+        self.assertIsNone(self.p.recv_msg(timeout=0.3))
+        for opr, job in ((2, b"one"), (3, b"two")):  # first come, first served
+            self.assertEqual(self.call(21, w, rec=job)[0], 0)
+            m = self.p.recv_msg()
+            self.assertEqual((m[0x08], m[M_AL], m[M_REC:M_REC + 3]), (opr, 0, job))
+        self.assertIsNone(self.p.recv_msg(timeout=0.3))
+
+    def test_fifo_multi_record_read_waits_for_the_rest(self):
+        self.fifo("MULTI.DO", suspend=1)
+        w, r = self.fifo_open("MULTI.DO", 1), self.fifo_open("MULTI.DO", 2)
+        self.call(21, w, rec=b"a")
+        self.p.send_msg(cfn(20, r, opr=2, ch=2))
+        got = [self.p.recv_msg()]
+        self.assertIsNone(self.p.recv_msg(timeout=0.3))
+        for x in (b"b", b"c"):
+            self.assertEqual(self.call(21, w, rec=x)[0], 0)
+            got.append(self.p.recv_msg())
+        self.assertEqual([bytes(m[M_REC:M_REC + 1]) for m in got], [b"a", b"b", b"c"])
+        self.assertEqual([m[10] & 4 for m in got], [4, 4, 0])  # continuation flag
+
+    def test_fifo_writer_waits_for_room(self):
+        path = self.fifo("FULL.DO", suspend=1, size=2)
+        w, r = self.fifo_open("FULL.DO", 1), self.fifo_open("FULL.DO", 2)
+        for x in (b"a", b"b"):
+            self.assertEqual(self.call(21, w, rec=x)[0], 0)
+        now = bytearray(w)
+        now[5] |= 0x80
+        self.assertEqual(self.call(21, now, rec=b"x")[0], 2)
+        # a two-record write: both parts wait, and stay in order
+        self.p.send_msg(cfn(21, w, rec=b"c", fcd=FMT[21] | 4))
+        self.p.send_msg(cfn(21, w, rec=b"d"))
+        self.assertIsNone(self.p.recv_msg(timeout=0.3))
+        self.assertEqual(self.call(20, r, opr=2)[2][M_REC:M_REC + 1], b"a")
+        self.assertIsNone(self.p.recv_msg(timeout=0.3))  # room for one only
+        self.p.send_msg(cfn(20, r, opr=2))
+        m = {x[0x08]: x for x in (self.p.recv_msg(), self.p.recv_msg())}
+        self.assertEqual(m[2][M_REC:M_REC + 1], b"b")
+        self.assertEqual(m[1][M_AL], 0)
+        self.assertEqual(self.header(path)[3], 2)
+        got = [self.call(20, r, opr=2)[2][M_REC:M_REC + 1] for _ in range(2)]
+        self.assertEqual(got, [b"c", b"d"])
+
+    def test_fifo_waiting_reader_that_ends_takes_nothing(self):
+        path = self.fifo("GONE.DO", suspend=1)
+        w = self.fifo_open("GONE.DO", 1)
+        # ended by T0, by a new request of the same process, by a lost link
+        self.p.send_msg(cfn(20, self.fifo_open("GONE.DO", 2), opr=2))
+        self.t0(2)
+        self.p.send_msg(cfn(20, self.fifo_open("GONE.DO", 3), opr=3))
+        self.call(17, fcb("GONE.DO"), opr=3)
+        other = P.Peer(self.port)
+        other.handshake()
+        f = reply_fcb(other.request(cfn(15, fcb("GONE.DO"))))
+        other.send_msg(cfn(20, f))
+        other.close()
+        time.sleep(0.2)
+        self.assertEqual(self.call(21, w, rec=b"job")[0], 0)
+        self.assertIsNone(self.p.recv_msg(timeout=0.3))
+        self.assertEqual(self.header(path)[3], 1)
+        r = self.fifo_open("GONE.DO", 4)
+        self.assertEqual(self.call(20, r, opr=4)[2][M_REC:M_REC + 3], b"job")
+
     def test_delete_refused_while_open_by_other(self):
         self.host("busy.dat", bytes(128))
         al, fa, _ = self.call(15, fcb("BUSY.DAT"), opr=1)

@@ -68,8 +68,8 @@ may carry the ACK of a DATA frame going the other way, in its seq byte:
   looks at the DATA itself. Only an ACK that has not been sent yet is carried
   in this way.
 * tdfsd answers most requests at once, so it carries the ACK in the reply.
-  If a request produces no reply straight away (a suspend wait, for example),
-  tdfsd sends a plain ACK.
+  If a request produces no reply straight away (it waits for a lock or for a
+  record in a FIFO, for example), tdfsd sends a plain ACK.
 * The TurboDOS drivers hold an ACK for up to 2 ticks (40 ms) so that the next
   request can carry it, and send a plain ACK after that. A DATA frame with
   bit 5 set, or a duplicate, is acknowledged at once. tdfsd sets bit 5 when it
