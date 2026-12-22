@@ -137,8 +137,8 @@ sysgen.sh, then run gates 2 and 3 on every transport that uses it.
   `logmsg(level, ...)` for logging.
 * Commit messages: a subject line, then a short body on what changed and
   why.
-* Don't commit `build/`, the TurboDOS distribution files or the tools. They
-  are not ours to publish.
+* Don't commit `build/`, the TurboDOS distribution files or the tools:
+  keep binaries out of the source tree.
 * Update README.md, docs/link-protocol.md and docs/connecting.md when
   behaviour, the protocol or the commands change.
 
@@ -163,9 +163,6 @@ How they depend on each other:
   emu2-cpm86-TurboDOS. Use a build from its default branch `local/cpm86`:
   older emus lack fixes the builds need (C-152 parse leaves DX at the end of
   the name, needed for GEN options under TZ80).
-* The TurboDOS distribution itself (.O, .REL, .CMD, .COM, STDSLAVE.PKG) is
-  not in any of these repositories and must not be committed: it is not ours
-  to publish.
 
 ## The lab (John's machine)
 
