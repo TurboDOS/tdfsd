@@ -7,6 +7,58 @@ speaks the native NETREQ/NETSVC message format, carried over a serial link,
 an NE2000 or virtio-net. Read README.md, docs/link-protocol.md and
 docs/connecting.md before changing behaviour.
 
+## Git workflow (required)
+
+These rules apply to every agent and every change, including one-line and
+documentation changes. They are the same in all TurboDOS repositories. Only
+John can waive one, for the change at hand.
+
+"The default branch" is `main`, except in emu2-cpm86-TurboDOS, where it is
+`local/cpm86`.
+
+**Branch, commit, pull request**
+
+1. **Never commit or push to the default branch.** Check with
+   `git status -sb` before the first edit and again before each commit. If
+   you are on the default branch, make a branch first.
+2. **Start from the current default branch:** `git fetch origin`, then
+   `git switch -c TOPIC origin/DEFAULT`. Use a short topic name
+   (`assign-keep-node`), or the branch your session was given. If the
+   checkout has someone else's changes, or another agent is using it, leave
+   it alone and work in your own `git worktree` or clone.
+3. **One subject per branch.** Put unrelated fixes in their own branch and
+   pull request. Split large work into commits that each build.
+4. **Stage files by name** and read `git diff --cached` before you commit.
+   Leave out build outputs, logs, credentials and stray edits.
+5. **Push the branch and open a pull request** to the default branch. Work
+   that is only in a local clone is not finished.
+6. **Don't merge until John says so for that pull request.** Passing checks
+   are not permission. Merge with a merge commit, as the history does.
+7. **Don't rewrite shared history.** No force-push to the default branch or
+   to a branch someone else uses, and no deleting branches, tags or commits
+   you didn't make.
+
+If you find you have committed to the default branch but not pushed, move
+the commits to a branch. If you have pushed, stop and tell John: don't
+revert or force-push on your own.
+
+**Check your work before you ask for a merge**
+
+1. Run the checks in this file that cover what you changed, on the commit
+   you push. If you change anything afterwards, run them again.
+2. For a bug fix or a new feature, show it working: add or extend a test
+   where the repository has a place for one, otherwise run the real program.
+3. Read the whole diff against the default branch (`git diff
+   origin/DEFAULT...HEAD`) as a reviewer would. Look for leftovers, files
+   that don't belong, and documentation the change makes wrong.
+4. If the change affects another repository (see "Related repositories"),
+   open its pull request too and link the two.
+5. In the pull request, say what changed and why, list the commands you ran
+   with their results, and list what you did **not** test and why (no
+   hardware, no TurboDOS tools, and so on).
+6. Report failures as they are. Never skip, weaken or delete a test to make
+   it pass, and never write "verified" about something you didn't run.
+
 ## Layout
 
 | Path | What it is |
@@ -28,10 +80,10 @@ docs/connecting.md before changing behaviour.
 
 ```sh
 make                 # tdfsd (C, gnu11, no dependencies beyond libc)
-make test            # test_link.py, test_fs.py, test_ether.py: no QEMU needed
+make test            # link, fs, ether, route and multi suites: no QEMU needed
 ```
 
-Run `make test` after any change to `src/`. All three suites must pass.
+Run `make test` after any change to `src/`. All five suites must pass.
 
 Building the TurboDOS side needs tools that are not in this repository:
 
