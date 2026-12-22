@@ -9,6 +9,8 @@
 # virtio-net (QEMU -machine pc).
 # SUFFIX U builds BOOTUND: bootund.0, a PXE network boot program (not a
 # floppy) that downloads OSSLAVEU.SYS over the boot ROM's UNDI stack.
+# SUFFIX P builds BOOTSMP: bootsmp.0, a PXE network boot program that
+# downloads OSSLAVEP.SYS (PC SMP master + AP slaves) over UNDI.
 set -e
 cd "$(dirname "$0")/.."
 out=${1:-build}
@@ -17,6 +19,11 @@ sfx=${2:-Q}
 if [ "$sfx" = U ]; then
     nasm -f bin -DUNDI -DSUFX="'U'" -o "$out/bootund.0" boot/bootser.asm
     echo "$out/bootund.0"
+    exit 0
+fi
+if [ "$sfx" = P ]; then
+    nasm -f bin -DUNDI -DSUFX="'P'" -o "$out/bootsmp.0" boot/bootser.asm
+    echo "$out/bootsmp.0"
     exit 0
 fi
 if [ "$sfx" = Q ]; then name=tdosboot; else name=tdosboot$sfx; fi
