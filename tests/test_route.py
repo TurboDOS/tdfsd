@@ -160,6 +160,15 @@ class RouteTest(unittest.TestCase):
             a.close()
             b.close()
 
+    def test_hello_again_keeps_node(self):
+        a = Machine(self.srv.port)
+        try:
+            for _ in range(3):
+                a.hello(seq=0, version=3, flags=a.flags)  # asks for an answer
+                self.assertEqual(a.wait_node(), a.assigned, "a repeated HELLO keeps the node")
+        finally:
+            a.close()
+
     def test_request_and_reply_between_machines(self):
         a = Machine(self.srv.port)
         b = Machine(self.srv.port)

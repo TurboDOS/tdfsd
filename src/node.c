@@ -172,6 +172,11 @@ static uint16_t pick(struct link *lk, const char *ident)
                     return cfg.pin[i].node;
                 logmsg(0, "link %d: pinned node 0x%04X is held by link %d", lk->id, cfg.pin[i].node, o->id);
             }
+    }
+    /* a peer that says HELLO again keeps the node it already has */
+    if (lk->node && !lk->node_claimed && !pinned_to_other(lk->node, ident))
+        return lk->node;
+    if (ident[0]) {
         for (int i = 0; i < nrec; i++)
             if (!strcmp(rec[i].ident, ident) && !link_by_node(rec[i].node) &&
                 !pinned_to_other(rec[i].node, ident))
