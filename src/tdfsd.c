@@ -978,6 +978,8 @@ int main(int argc, char **argv)
         int n = 0;
         uint64_t now = now_ms(), deadline = UINT64_MAX;
 
+        fs_wake(now); /* a link that went away may have held a lock */
+
         for (int t = 0; t < cfg.ntty; t++) {
             if (tty_link[t])
                 continue;

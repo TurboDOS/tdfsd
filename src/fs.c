@@ -2350,10 +2350,11 @@ static void log_req(struct link *lk, const uint8_t *q, int tfn, int fn, int al, 
 
 static void fs_request1(struct link *lk, uint8_t *msg, int len, uint64_t now);
 
-void fs_request(struct link *lk, uint8_t *msg, int len, uint64_t now)
+/* Retry the requests that wait, if a lock was released or a FIFO changed.
+ * The main loop calls this too: a machine that goes away releases its locks
+ * without a request. */
+void fs_wake(uint64_t now)
 {
-    wake_pending = 0;
-    fs_request1(lk, msg, len, now);
     while (wake_pending && pending) {
         wake_pending = 0;
         struct pend *p = pending;
@@ -2366,6 +2367,13 @@ void fs_request(struct link *lk, uint8_t *msg, int len, uint64_t now)
             p = n;
         }
     }
+    wake_pending = 0;
+}
+
+void fs_request(struct link *lk, uint8_t *msg, int len, uint64_t now)
+{
+    fs_request1(lk, msg, len, now);
+    fs_wake(now);
 }
 
 static void fs_request1(struct link *lk, uint8_t *msg, int len, uint64_t now)

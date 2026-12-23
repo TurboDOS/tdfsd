@@ -553,6 +553,39 @@ class FsTest(unittest.TestCase):
         self.call(16, fb, opr=2)
         self.assertEqual(self.call(15, fcb("SUS.DAT"), opr=3)[0], 0)
 
+    def lock_and_wait(self, name):
+        """Another machine locks record 1 of NAME, ours waits for it."""
+        self.host(name.lower(), bytes(128 * 4))
+        other = P.Peer(self.port, boot_id=0x22222222)
+        self.addCleanup(other.close)
+        other.handshake()
+        r = other.request(cfn(15, fcb(name, attrs=(5,))))
+        self.assertEqual(r[M_AL], 0)
+        fa = reply_fcb(r)
+        fa[33:36] = b"\x01\0\0"
+        self.assertEqual(other.request(cfn(42, fa))[M_AL], 0)
+        al, fb, _ = self.call(15, fcb(name, attrs=(5,)))
+        self.assertEqual(al, 0)
+        fb[33:36] = b"\x01\0\0"
+        fb[36] = 0x40  # COMPAT: suspend until the lock is free
+        self.p.send_msg(cfn(42, fb))
+        self.assertIsNone(self.p.recv_msg(timeout=0.5))  # still waiting
+        return other
+
+    def assert_woken(self):
+        r = self.p.recv_msg(timeout=3)
+        self.assertIsNotNone(r, "the waiting lock request was not answered")
+        self.assertEqual(r[M_AL], 0)
+
+    def test_lock_suspend_and_disconnect(self):
+        self.lock_and_wait("SUSD.DAT").close()
+        self.assert_woken()
+
+    def test_lock_suspend_and_restart(self):
+        """The holder restarts: a new boot id on the same connection."""
+        self.lock_and_wait("SUSR.DAT").hello(seq=0, boot_id=0x33333333)
+        self.assert_woken()
+
     # ---- FIFO files ---------------------------------------------------
 
     def fifo(self, name, disk=1, suspend=0, size=3):
