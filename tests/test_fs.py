@@ -853,6 +853,23 @@ class FsTest(unittest.TestCase):
         t29(4, 0xFF, 5)
         t29(5, 0xFF, 6)
 
+    def fatdir(self, sub, path=b""):
+        """T41 module FATDIR (base function 1) on drive A: AL, record"""
+        body = bytearray([0, 41, 0x10, 0, 0, 1 + sub, 0, 0x20]) + path.ljust(128, b"\0")
+        r = self.p.request(P.message(fcd=0x50, body=body))
+        return r[M_AL], bytes(r[0x13:]).split(b"\0")[0]
+
+    def test_chdir_not_into_user_areas(self):
+        for d in ("5", "31", "32", "05", "5X", "SUB/5"):
+            os.makedirs(os.path.join(self.a, d))
+        for d in (b"5", b"/5", b"A:/31", b"SUB/../5"):
+            self.assertEqual(self.fatdir(0, d)[0], 0xFF, d)
+            self.assertEqual(self.fatdir(1), (0, b"\\"), d)
+        for d in (b"32", b"05", b"5X", b"SUB/5"):       # no user areas
+            self.assertEqual(self.fatdir(0, b"/" + d)[0], 0, d)
+            self.assertEqual(self.fatdir(1), (0, b"\\" + d.replace(b"/", b"\\")), d)
+        self.assertEqual(self.fatdir(0, b"/")[0], 0)
+
     def test_queue_validate_only(self):
         f = fcb("????????.???")
         body = bytearray([0, 30, 0, 0, 0, 0xFF, 0, 0x20]) + f  # BL = -1: check only
