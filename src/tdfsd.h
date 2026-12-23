@@ -242,6 +242,7 @@ void prt_session_end(int link, const uint8_t *key);
 int prt_queue_file(int queue, const char *path);
 int prt_despool(int printer, int dl, int dh, uint8_t *bl, uint8_t *bh);
 void fs_request(struct link *lk, uint8_t *msg, int len, uint64_t now);
+void fs_wake(uint64_t now);
 void fs_link_reset(struct link *lk);
 void fs_node_reset(struct link *lk, uint16_t node);
 
