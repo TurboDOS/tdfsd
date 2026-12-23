@@ -41,8 +41,9 @@ Unknown types are ignored.
   frame and waits for the ACK with the same seq before sending the next.
   After an ACK it flips the bit.
 * With no ACK after 500 ms the sender sends the same frame again. After 6
-  sends without an ACK it gives up: the TurboDOS driver reports the peer as
-  crashed, and tdfsd drops the message and logs it.
+  sends without an ACK (3 s) the TurboDOS driver gives up and reports the
+  peer as crashed. tdfsd goes on, every 2 seconds from then on, until the
+  link starts over (see "Long pauses").
 * The receiver remembers the seq of the last DATA frame it accepted
   ("none" after start-up or a peer restart). A DATA frame with that same seq
   is a duplicate: it is acknowledged again and discarded.
@@ -83,8 +84,8 @@ reply) and reply (carrying the ACK of the request).
 
 ## HELLO and peer restarts
 
-* Each side picks a boot id when it starts (tdfsd: random; TurboDOS: from the
-  PIT counter and the CMOS clock). It sends HELLO with seq 0 when it starts
+* Each side picks a boot id when it starts (tdfsd: random, and its own for
+  every link; TurboDOS: from the PIT counter and the CMOS clock). It sends HELLO with seq 0 when it starts
   and when a TCP connection opens, and repeats it every second until it gets
   any HELLO back.
 * A side receiving HELLO with seq 0 answers with HELLO seq 1.
@@ -96,6 +97,49 @@ reply) and reply (carrying the ACK of the request).
 * The boot loader BOOTSER sends HELLO too, with its own boot id, so the
   operating system that follows it is seen as a restart.
 
+## Long pauses
+
+A machine or tdfsd may stand still for many seconds and then go on where it
+was: a paused or snapshotted VM, a stalled disk. Each side then still has its
+sequence bits, but the other side may have given up in the meantime. Two rules
+keep a program from getting no answer, or the answer to another request:
+
+* **Whoever forgets the state of a link takes a new boot id.** The peer then
+  forgets its own state too, and TurboDOS ends the requests that wait. tdfsd
+  used to forget a link after 8 seconds of silence and kept its boot id, so
+  the driver could take the next answer for a duplicate and discard it.
+* **An answer to a request that was given up is not sent.** A driver that gave
+  up keeps its sequence bit and uses it for the next request; NETMGR gives an
+  answer to whoever asks next with the same process id. So a late answer would
+  be taken as the answer to that next request.
+
+For this tdfsd does the following, with any driver of version 2 or later:
+
+* It keeps the state of a silent machine, its open files and its locks for
+  `silence` seconds (tdfsd.conf, default 120), and goes on sending PING and
+  the message that waits for its ACK. A machine that other machines send
+  requests to, and a tdfsd on the other end of an uplink, get 8 seconds as
+  before: somebody waits for them.
+* It reads everything that has arrived before it executes a request, and again
+  before it answers one that took long. The request has been given up when it
+  has come 6 times, or when another message follows with the same sequence bit.
+* To start a link over, it drops the sessions and what is queued, takes a new
+  boot id and ignores DATA and ACK. Half a second after it hears the peer
+  again it sends HELLO with seq 0, every second until the answer with seq 1.
+  The half second lets the driver hand TurboDOS a message it already holds;
+  otherwise that message would come after the crash report.
+
+What tdfsd cannot see is a frame that is held up between the two sides, in the
+network or in the virtual machine's network card, while both go on. If the
+driver gives a request up, sends the next one, and only then the copies of the
+first one arrive, tdfsd may have answered the first one by the time it sees the
+second. Only the driver can prevent that, by taking a new boot id itself when
+it gives up, and ignoring DATA until tdfsd has answered its HELLO.
+The drivers do not do this yet.
+
+Between two tdfsd servers on one Ethernet segment both need this version: an
+older one that forgets the link keeps its boot id, as before.
+
 ## Polled peers (HELLO flags bit 0)
 
 A peer that runs the link only while it has a request of its own in
@@ -103,15 +147,17 @@ progress sets bit 0 of the HELLO flags byte. TurboDOS/PC over a DOS packet
 driver (TPCPKT) does this: between DOS calls nothing on the PC reads the
 network. tdfsd then never sends PING to that peer and never treats its
 silence as a restart; the peer's next HELLO with a new boot id still
-resets the link. The peer itself still sends PING while it waits for a
+resets the link. A message that has no ACK is sent until then, however long
+that takes. The peer itself still sends PING while it waits for a
 reply.
 
 ## PING and PONG
 
 * A side that has received nothing for 2 seconds sends PING; the peer answers
   PONG. Any valid frame counts as traffic.
-* After 3 PINGs with nothing received (about 6 seconds), the peer is treated
-  as gone, in the same way as a restart.
+* After 3 PINGs with nothing received (about 8 seconds), a TurboDOS driver
+  treats tdfsd as gone, in the same way as a restart. tdfsd waits longer for
+  most machines (see "Long pauses").
 * A TCP disconnect on the tdfsd side ends the link at once.
 
 ## Addressing
@@ -265,7 +311,7 @@ others are **members** (`controller = no`).
   drives to any machine whose `.PAR` addresses its node (routed through the
   controller). When `UNREACH` arrives from the controller for a lost node,
   the member drops file/print sessions owned by that node. If the controller
-  goes silent, the member drops uplink sessions and resumes broadcasting
+  goes silent for 8 seconds, the member drops uplink sessions and resumes broadcasting
   HELLO.
 * **Member's second circuit:** If a member also serves local TCP or serial
   links, those links live on a separate second circuit (`local_node`,

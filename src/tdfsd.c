@@ -291,6 +291,12 @@ static void read_config(const char *path, int must_exist)
                 fprintf(stderr, "%s:%d: probe must be 0..10\n", path, ln);
                 exit(2);
             }
+        } else if (!strcasecmp(k, "silence")) {
+            cfg.silence = atoi(v);
+            if (cfg.silence < 1 || cfg.silence > 86400) {
+                fprintf(stderr, "%s:%d: silence must be 1..86400 seconds\n", path, ln);
+                exit(2);
+            }
         } else if (!strcasecmp(k, "local_node")) {
             cfg.local_node = (uint16_t)strtol(v, NULL, 0);
             cfg.local_node_set = 1;
@@ -625,7 +631,7 @@ static void close_link(int i, const char *why);
 static void ether_input(int n, uint64_t now)
 {
     uint32_t my_bid = link_boot_id();
-    for (int burst = 0; burst < 64; burst++) {
+    for (;;) { /* all there is: link_run counts on it */
         uint8_t f[2048];
         struct sockaddr_storage sa;
         socklen_t sl = sizeof(sa);
@@ -646,7 +652,7 @@ static void ether_input(int n, uint64_t now)
         if (is_hello)
             memcpy(&pbid, f + 22, 4);
         if (!memcmp(src, ether_mac[n], 6)) {
-            if (!is_hello || pbid == my_bid)
+            if (!is_hello || link_is_own_boot(pbid))
                 continue; /* our own frame */
         }
 
@@ -831,6 +837,7 @@ int main(int argc, char **argv)
     cfg.route = 1;
     cfg.controller = 1;
     cfg.probe = 3;
+    cfg.silence = 120;
     memcpy(cfg.mac, (const uint8_t[]){0x02, 0x00, 0x54, 0x44, 0x46, 0x53}, 6);
     cfg.suffix = 'Q';
     snprintf(cfg.sysdir, sizeof(cfg.sysdir), ".");
@@ -1087,23 +1094,33 @@ int main(int argc, char **argv)
                 continue;
             if (pfd[k].revents & (POLLIN | POLLHUP | POLLERR)) {
                 uint8_t buf[4096];
-                ssize_t r = read(links[i]->fd, buf, sizeof(buf));
-                if (r == 0) {
+                ssize_t r;
+                while ((r = read(links[i]->fd, buf, sizeof(buf))) > 0)
+                    link_input(links[i], buf, r, now); /* all there is: link_run counts on it */
+                if (r == 0)
                     close_link(i, "peer disconnected");
-                    continue;
-                }
-                if (r < 0) {
-                    if (errno != EAGAIN && errno != EINTR)
-                        close_link(i, strerror(errno));
-                    continue;
-                }
-                link_input(links[i], buf, r, now);
+                else if (errno != EAGAIN && errno != EINTR)
+                    close_link(i, strerror(errno));
             }
+        }
+        /* Execute what has come.  After a slow request (a stalled disk) the
+           input is read again before anything else is executed or answered.
+           Replies that waited for that go first. */
+        static int run_next;
+        for (int i = 0; i < MAXLINKS; i++)
+            if (links[i] && links[i]->tx_hold)
+                link_run(links[i], now);
+        for (int c = 0; c < MAXLINKS && now_ms() - now < LK_FRESH_MS; c++) {
+            int i = run_next;
+            run_next = (run_next + 1) % MAXLINKS;
+            if (links[i])
+                link_run(links[i], now);
         }
         for (int i = 0; i < MAXLINKS; i++) {
             if (!links[i])
                 continue;
-            link_timer(links[i], now);
+            if (!links[i]->rx_held && !links[i]->tx_hold)
+                link_timer(links[i], now);
             flush_out(i);
         }
     }

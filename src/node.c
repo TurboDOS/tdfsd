@@ -264,6 +264,19 @@ static void no_service(struct link *lk, const uint8_t *q, int len, uint64_t now)
     link_send_msg(lk, r, len, now);
 }
 
+/* The link of the machine a message goes to; NULL when it has gone. */
+static struct link *route_to(uint16_t did, int reply, uint64_t now)
+{
+    struct link *to = cfg.route ? link_by_node(did) : NULL;
+    if (to) {
+        if (!reply)
+            to->served = 1; /* somebody waits for it: no long silence any more */
+        link_check_silence(to, now);
+        to = link_by_node(did);
+    }
+    return to;
+}
+
 /* Pass a message to another machine.  Returns 1 if the message was not
    for tdfsd (passed on, or answered as undeliverable), 0 to serve it here. */
 int node_route(struct link *lk, uint8_t *q, int len, uint64_t now)
@@ -276,7 +289,7 @@ int node_route(struct link *lk, uint8_t *q, int len, uint64_t now)
             return 0;
         if ((did >> 8) != (cfg.local_node >> 8))
             return 0;
-        struct link *to = cfg.route ? link_by_node(did) : NULL;
+        struct link *to = route_to(did, reply, now);
         if (!to || (!reply && (to->peer_flags & LK_HF_POLLED))) {
             logmsg(1, "link %d: %s for local node 0x%04X: %s", lk->id, reply ? "reply dropped" : "request refused",
                    did, !cfg.route ? "routing is off" : !to ? "no such node" : "node takes no requests");
@@ -308,7 +321,7 @@ int node_route(struct link *lk, uint8_t *q, int len, uint64_t now)
 
     if (!lk->node || did == cfg.local_node || (did & 0xFF) == 0 || (did >> 8) != (cfg.local_node >> 8))
         return 0;
-    struct link *to = cfg.route ? link_by_node(did) : NULL;
+    struct link *to = route_to(did, reply, now);
     if (!to || to == lk || (!reply && (to->peer_flags & LK_HF_POLLED))) {
         logmsg(1, "link %d: %s for node 0x%04X: %s", lk->id, reply ? "reply dropped" : "request refused", did,
                !cfg.route ? "routing is off" : !to ? "no such node" : "node takes no requests");

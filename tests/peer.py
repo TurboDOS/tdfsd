@@ -175,3 +175,84 @@ class Peer:
             if f[0] == DATA and f[1] != self.last_rx_seq:
                 self.last_rx_seq = f[1]
                 return f[2]
+
+
+class Driver(Peer):
+    """The link state of the TurboDOS drivers (CKTSER, CKTVIO, CKTNE2, CKTUND,
+    CKTWBW, CKTW55) up to December 2026: what they keep and what they forget
+    when a send fails or the server's boot id changes."""
+
+    TMO, MAXTX = 0.5, 6
+
+    def __init__(self, port, **kw):
+        super().__init__(port, **kw)
+        self.lastrx = None
+        self.srvboot = None
+        self.acked = None
+        self.crashes = 0
+        while self.srvboot is None:
+            self.poll(0.1)
+
+    def poll(self, timeout):
+        """The poll routine: handle the frames that have come."""
+        f = self.recv_frame(timeout, auto=False)
+        while f:
+            self.take(*f)
+            f = self.recv_frame(0, auto=False) if self.frames else None
+
+    def take(self, t, seq, pl):
+        if t == PING:
+            self.send(PONG, 0)
+        elif t == ACK:
+            self.acked = seq
+        elif t == HELLO:
+            boot = pl[4:8]
+            if self.srvboot is not None and boot != self.srvboot:
+                self.lastrx, self.txseq = None, 0
+                self.crashes += 1
+                self.crash()
+            self.srvboot = boot
+            if seq == 0:
+                self.hello(seq=1, version=3)
+        elif t == DATA:
+            if seq & 0x80:
+                self.acked = (seq >> 6) & 1
+            seq &= 1
+            if seq != self.lastrx:
+                self.lastrx = seq
+                self.inbox.append(pl)
+            self.send(ACK, seq)
+
+    def crash(self):
+        """NETMGR's CRASH: the replies already here are forgotten."""
+        self.inbox.clear()
+
+    def transmit(self, msg):
+        """SEND: True once it is acknowledged, False after giving up."""
+        for _ in range(self.MAXTX):
+            self.acked = None
+            self.send(DATA, self.txseq, msg)
+            end = time.time() + self.TMO
+            while time.time() < end:
+                self.poll(max(0.001, end - time.time()))
+                if self.acked is not None and self.acked == self.txseq:
+                    self.txseq ^= 1
+                    return True
+        self.crash()
+        return False
+
+    def reply(self, timeout=3.0):
+        """RCVREP: the next reply, "crash" if the server went, or None."""
+        seen, end = self.crashes, time.time() + timeout
+        while time.time() < end:
+            if self.inbox:
+                return self.inbox.pop(0)
+            if self.crashes != seen:
+                return "crash"
+            self.poll(max(0.001, end - time.time()))
+        return None
+
+    def call(self, msg, timeout=3.0):
+        """One request the way a program sees it: a reply, "crash" for an
+        error TurboDOS reports, or None when the program would hang."""
+        return self.reply(timeout) if self.transmit(msg) else "crash"
