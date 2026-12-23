@@ -79,6 +79,8 @@ with Ethernet boot) are done.
   directory; add ` ro` at the end of the line to serve it read-only.
 * User 0 is the directory itself, user n (1-31) its subdirectory `n`,
   created on the first write.
+  Other subdirectories belong to user 0 and are entered with `CD`. `CD 5`
+  in the root of a drive is refused: use `5:` for the files of user 5.
 * Host names that fit 8.3 appear in upper case and match without regard to
   case; other names are hidden. A partial last record reads as padding with
   ^Z, and COPY's exact byte count (C30 with f6) trims the host file to the

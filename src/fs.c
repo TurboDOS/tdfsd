@@ -1745,6 +1745,17 @@ static void fat_host_dir(int drv, const char *rel, char *out, size_t n)
         snprintf(out, n, "%s", cfg.drive[drv]);
 }
 
+/* Is rel, relative to the drive root, in the directory of user 1-31
+ * (user_dir)?  Those files are reached with the user number, not with CD. */
+static int is_user_area(const char *rel)
+{
+    char *end;
+    if (rel[0] < '1' || rel[0] > '9')
+        return 0;
+    long user = strtol(rel, &end, 10);
+    return user <= 31 && (*end == 0 || *end == '/');
+}
+
 static int fat_resolve_dir(int drv, const char *cwd, const char *in, char *out_rel, size_t outsz)
 {
     char rel[256];
@@ -2095,7 +2106,7 @@ static int t_userfn(struct rq *q)
         char path[128], new_rel[256];
         memcpy(path, q->rec, 127);
         path[127] = 0;
-        if (fat_resolve_dir(drv, cwd, path, new_rel, sizeof(new_rel)))
+        if (fat_resolve_dir(drv, cwd, path, new_rel, sizeof(new_rel)) || is_user_area(new_rel))
             return 0xFF;
         cwd_set(q->lk->id, oid, drv, new_rel);
         return 0;
