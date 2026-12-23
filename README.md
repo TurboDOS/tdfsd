@@ -206,6 +206,9 @@ as before.
 * Linux programs should not change a file while TurboDOS has it open.
 * Locks live in tdfsd's memory: a tdfsd restart drops them (open files
   reopen by name, unlocked).
+* A machine that goes away without restarting (switched off, unplugged) keeps
+  its open files and locks for 2 minutes, in case it is only paused. Set
+  `silence` in tdfsd.conf to change that.
 * Up to 512 files open at once across all slaves.
 
 ## Layout

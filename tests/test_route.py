@@ -245,6 +245,19 @@ class RouteTest(unittest.TestCase):
         finally:
             a.close()
 
+    def test_silent_server_is_reported(self):
+        """A machine that others use gets no long silence: whoever waits for
+        its answer is told after the PINGs, and the next request is refused."""
+        a, b = Machine(self.srv.port), Machine(self.srv.port)
+        gone = b.assigned
+        try:
+            a.send_msg(tfunc(41, did=gone, sid=a.assigned))
+            self.assertEqual(a.expect_unreach(timeout=11), gone)
+            self.assert_no_service(a.request(tfunc(41, did=gone, sid=a.assigned)), gone, a.assigned)
+        finally:
+            a.close()
+            b.close()
+
     def test_polled_peer_takes_no_requests(self):
         a = Machine(self.srv.port)
         pc = Machine(self.srv.port, flags=P.HF_POLLED)

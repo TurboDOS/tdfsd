@@ -37,6 +37,9 @@
 #define LK_HELLO_MS 1000
 #define LK_IDLE_MS 2000
 #define LK_MAXPINGS 3
+#define LK_SLOW_MS 2000    /* between sends after the first LK_MAXSENDS */
+#define LK_FRESH_MS 200    /* input read longer ago than this is read again before a reply goes */
+#define LK_SETTLE_MS 500   /* peer heard again: time its driver gets to hand on what it holds */
 #define LK_TXQ 160 /* starting transmit queue: a 128-record read is queued at once */
 #define LK_TXQ_MAX 16384 /* the queue grows up to this: a load file streams every record */
 
@@ -104,6 +107,7 @@ struct config {
     int assign_set;       /* 1 if assign was set in config */
     int route;            /* 1: pass messages between machines */
     int controller;       /* 1: segment controller (default), 0: member */
+    int silence;          /* seconds a machine may be silent before its link starts over */
     int probe;            /* controller startup HELLO probes (default 3) */
     uint16_t local_node;  /* member's local circuit node; == node on controller */
     int local_node_set;   /* 1 if local_node was set in config */
@@ -124,6 +128,14 @@ extern FILE *tracef;
 struct txmsg {
     uint8_t len;
     uint8_t data[LK_MAXMSG];
+};
+
+/* struct link.restart */
+enum {
+    LK_RS_NONE,
+    LK_RS_SILENT, /* waiting for the first frame from the peer */
+    LK_RS_SETTLE, /* heard it; HELLO follows after LK_SETTLE_MS */
+    LK_RS_HELLO,  /* HELLO with the new boot id sent, not answered yet */
 };
 
 struct link {
@@ -154,6 +166,9 @@ struct link {
     int ack_pending;      /* -1 = none, else seq of a DATA not yet acknowledged */
     int peer_version;     /* from the peer's HELLO */
     int peer_flags;       /* HELLO flags byte, LK_HF_* */
+    struct txmsg rx;      /* the last DATA accepted */
+    int rx_held;          /* 1: not executed yet (link_run) */
+    int rx_copies;        /* times it has come */
 
     /* transmit side */
     uint8_t txseq;
@@ -163,12 +178,17 @@ struct link {
     int awaiting_ack;
     int sends;
     uint64_t retry_at;
+    uint64_t tx_since;    /* first send of the message that waits for its ACK */
+    int tx_hold;          /* 1: a request has been executed, its reply waits (link_run) */
 
     /* outgoing socket bytes */
     uint8_t *obuf;
     size_t olen, ocap;
 
     /* liveness */
+    uint32_t boot_id;     /* ours on this link: a new one tells the peer to start over */
+    int restart;          /* LK_RS_*: the peer has not taken our new boot id yet */
+    int served;           /* another machine has sent this one a request */
     uint32_t peer_boot;
     int peer_known;
     int hello_ok;
@@ -192,6 +212,9 @@ uint32_t link_boot_id(void);
 void link_init(struct link *lk, int fd, int id, const char *peer);
 void link_free(struct link *lk);
 void link_input(struct link *lk, const uint8_t *p, size_t n, uint64_t now);
+void link_run(struct link *lk, uint64_t input_at);
+void link_check_silence(struct link *lk, uint64_t now);
+int link_is_own_boot(uint32_t bid);
 void link_timer(struct link *lk, uint64_t now);
 uint64_t link_next_deadline(struct link *lk);
 int link_send_msg(struct link *lk, const uint8_t *msg, int len, uint64_t now);

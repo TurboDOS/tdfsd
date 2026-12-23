@@ -14,15 +14,33 @@
 
 static uint32_t my_boot_id;
 
+static uint32_t new_boot_id(uint32_t old)
+{
+    uint32_t id;
+    if (getrandom(&id, sizeof(id), 0) != sizeof(id))
+        id = ((uint32_t)getpid() + (uint32_t)now_ms()) * 2654435761u;
+    while (!id || id == old)
+        id++;
+    return id;
+}
+
+/* Our boot id in the HELLOs that belong to no link.  A link has its own,
+   because the sequence state it stands for is the link's. */
 uint32_t link_boot_id(void)
 {
-    if (!my_boot_id) {
-        if (getrandom(&my_boot_id, sizeof(my_boot_id), 0) != sizeof(my_boot_id))
-            my_boot_id = (uint32_t)getpid() * 2654435761u;
-        if (!my_boot_id)
-            my_boot_id = 1;
-    }
+    if (!my_boot_id)
+        my_boot_id = new_boot_id(0);
     return my_boot_id;
+}
+
+int link_is_own_boot(uint32_t bid)
+{
+    struct link *all[64];
+    int n = link_list(all, 64);
+    for (int i = 0; i < n; i++)
+        if (all[i]->boot_id == bid)
+            return 1;
+    return bid == link_boot_id();
 }
 
 uint16_t crc16(const uint8_t *p, int n)
@@ -123,7 +141,7 @@ static void send_data(struct link *lk, const struct txmsg *m)
    the boot id; older peers ignore the extra bytes. */
 static void send_hello(struct link *lk, uint8_t seq)
 {
-    uint32_t bid = link_boot_id();
+    uint32_t bid = lk->boot_id;
     uint16_t my_node = lk->is_uplink ? cfg.node : cfg.local_node;
     uint8_t flags = lk->is_uplink ? LK_HF_SERVER : (LK_HF_SERVER | LK_HF_CTRL);
     uint8_t p[10];
@@ -161,7 +179,7 @@ void link_init(struct link *lk, int fd, int id, const char *peer)
     lk->last_rx_seq = -1;
     lk->ack_pending = -1;
     lk->peer_version = 1;
-    (void)link_boot_id();
+    lk->boot_id = new_boot_id(0);
 }
 
 void link_free(struct link *lk)
@@ -185,8 +203,9 @@ void link_start(struct link *lk, uint64_t now)
 
 static void tx_kick(struct link *lk, uint64_t now)
 {
-    if (lk->awaiting_ack || lk->txq_count == 0)
+    if (lk->awaiting_ack || lk->txq_count == 0 || lk->tx_hold || lk->restart)
         return;
+    lk->tx_since = now;
     send_data(lk, &lk->txq[lk->txq_head]);
     lk->awaiting_ack = 1;
     lk->sends = 1;
@@ -240,7 +259,40 @@ static void link_reset(struct link *lk, const char *why)
     lk->awaiting_ack = 0;
     lk->txq_count = 0;
     lk->txq_head = 0;
+    lk->rx_held = 0;
+    lk->rx_copies = 0;
+    lk->tx_hold = 0;
+    lk->restart = LK_RS_NONE;
+    lk->served = 0;
     msg_link_reset(lk, why);
+}
+
+/* Start the link over although the peer has not restarted.  The peer keeps
+   its sequence state and any request it waits for until it sees another boot
+   id from us, so it gets one: its driver then reports us as crashed and
+   TurboDOS ends the requests.  Until the peer has answered that HELLO nothing
+   else counts, in either direction. */
+static void link_restart(struct link *lk, const char *why, uint64_t now)
+{
+    logmsg(0, "link %d: %s, starting over", lk->id, why);
+    link_reset(lk, why);
+    lk->pings = 0;
+    lk->ping_at = now;
+    if (lk->peer_version < 2) { /* a boot loader: it knows no HELLO */
+        lk->peer_known = 0;
+        lk->hello_ok = 0;
+        lk->hello_at = now;
+        return;
+    }
+    lk->boot_id = new_boot_id(lk->boot_id);
+    lk->hello_ok = 0;
+    if (lk->is_uplink) { /* a tdfsd takes it at any time */
+        lk->peer_known = 0;
+        lk->hello_at = now;
+        ether_uplink_reset(lk);
+        return;
+    }
+    lk->restart = LK_RS_SILENT;
 }
 
 static void got_ack(struct link *lk, int seq, uint64_t now)
@@ -279,14 +331,37 @@ static void frame_in(struct link *lk, uint64_t now)
     lk->last_rx = now;
     lk->pings = 0;
     lk->ping_at = now + LK_IDLE_MS;
+    if (lk->restart == LK_RS_SILENT) {
+        /* The driver may hold a message from before, one it has not handed to
+           TurboDOS yet.  It must be gone when the crash report comes, or it
+           would be taken as the answer to a later request. */
+        lk->restart = LK_RS_SETTLE;
+        lk->hello_at = now + LK_SETTLE_MS;
+    }
 
     switch (type) {
     case FT_DATA:
+        if (lk->restart)
+            return;
         if (seq & LK_PIGGY)
             got_ack(lk, (seq & LK_PIGGY_SEQ) ? 1 : 0, now);
         seq &= 1;
         if (seq == lk->last_rx_seq) {
-            send_frame(lk, FT_ACK, seq, NULL, 0); /* duplicate */
+            /* A TurboDOS driver gives a request up after LK_MAXSENDS sends and
+               uses its seq again for the next one.  An answer sent now would
+               be taken as the answer to that next request. */
+            if (lk->peer_version >= 2 && !(lk->peer_flags & LK_HF_SERVER)) {
+                if (plen != lk->rx.len || memcmp(pl, lk->rx.data, plen)) {
+                    link_restart(lk, "the peer gave a request up and sent another", now);
+                    return;
+                }
+                if (++lk->rx_copies >= LK_MAXSENDS) {
+                    link_restart(lk, "the peer has given a request up", now);
+                    return;
+                }
+            }
+            if (!lk->rx_held && !lk->tx_hold)
+                send_frame(lk, FT_ACK, seq, NULL, 0); /* duplicate */
             return;
         }
         if (plen < M_HDRLEN || pl[M_LEN] != plen) {
@@ -295,15 +370,14 @@ static void frame_in(struct link *lk, uint64_t now)
             return;
         }
         lk->last_rx_seq = seq;
-        /* The reply, if msg_receive sends one now, carries the ACK. */
-        lk->ack_pending = seq;
-        msg_receive(lk, pl, plen, now);
-        if (lk->ack_pending >= 0) {
-            send_frame(lk, FT_ACK, seq, NULL, 0);
-            lk->ack_pending = -1;
-        }
+        lk->rx.len = (uint8_t)plen;
+        memcpy(lk->rx.data, pl, plen);
+        lk->rx_copies = 1;
+        lk->rx_held = 1; /* link_run executes it */
         break;
     case FT_ACK:
+        if (lk->restart)
+            return;
         got_ack(lk, seq, now);
         break;
     case FT_HELLO: {
@@ -312,6 +386,12 @@ static void frame_in(struct link *lk, uint64_t now)
         uint32_t boot;
         memcpy(&boot, pl + 4, 4);
         uint16_t node = pl[2] | (pl[3] << 8);
+        if (lk->restart && boot == lk->peer_boot) {
+            if (lk->restart != LK_RS_HELLO || seq == 0)
+                return; /* not the answer to our new boot id */
+            lk->restart = LK_RS_NONE;
+            logmsg(1, "link %d: peer has started over", lk->id);
+        }
         if (!lk->peer_known || boot != lk->peer_boot) {
             logmsg(1, "link %d: peer node 0x%04X %s (boot id %08X, protocol %d)", lk->id, node,
                    lk->peer_known ? "restarted" : "up", boot, pl[0]);
@@ -425,51 +505,86 @@ void link_input(struct link *lk, const uint8_t *p, size_t n, uint64_t now)
     }
 }
 
+/* Execute the request that has come and send its reply.  input_at is when
+   everything waiting from the peers was last read: the copies of a request
+   that the peer has given up are then counted, and link_restart has thrown it
+   away.  When the request itself, or another machine's, took long, the reply
+   waits until the input has been read again. */
+void link_run(struct link *lk, uint64_t input_at)
+{
+    if (lk->rx_held) {
+        struct txmsg m = lk->rx; /* msg_receive may change its copy */
+        lk->rx_held = 0;
+        lk->tx_hold = 1;
+        /* The reply, if msg_receive queues one, carries the ACK. */
+        lk->ack_pending = lk->last_rx_seq;
+        msg_receive(lk, m.data, m.len, now_ms());
+    }
+    if (!lk->tx_hold)
+        return;
+    uint64_t now = now_ms();
+    if (now - input_at >= LK_FRESH_MS)
+        return;
+    lk->tx_hold = 0;
+    tx_kick(lk, now);
+    if (lk->ack_pending >= 0) {
+        send_frame(lk, FT_ACK, (uint8_t)lk->ack_pending, NULL, 0);
+        lk->ack_pending = -1;
+    }
+}
+
+/* Start over a link whose peer has been silent too long.  A paused machine
+   (a snapshot, a stalled disk) goes on where it was, so it gets cfg.silence.
+   Other machines wait for one that serves them, and a member finds the
+   controller again by its HELLOs: those get the time of the PINGs only. */
+void link_check_silence(struct link *lk, uint64_t now)
+{
+    uint64_t limit = (uint64_t)cfg.silence * 1000, pings = LK_IDLE_MS * (LK_MAXPINGS + 1);
+    if (!lk->peer_known || lk->restart || (lk->peer_flags & LK_HF_POLLED))
+        return;
+    if ((lk->served || lk->is_uplink || (lk->peer_flags & LK_HF_SERVER)) && limit > pings)
+        limit = pings;
+    if (now >= lk->last_rx + limit)
+        link_restart(lk, "peer silent, treating it as gone", now);
+}
+
 void link_timer(struct link *lk, uint64_t now)
 {
-    if (!lk->hello_ok && now >= lk->hello_at) {
+    link_check_silence(lk, now);
+    if (!lk->hello_ok && lk->restart != LK_RS_SILENT && now >= lk->hello_at) {
+        if (lk->restart)
+            lk->restart = LK_RS_HELLO;
         send_hello(lk, 0);
         lk->hello_at = now + LK_HELLO_MS;
     }
     if (lk->awaiting_ack && now >= lk->retry_at) {
-        if (lk->sends >= LK_MAXSENDS) {
-            logmsg(0, "link %d: no ACK after %d sends, message dropped", lk->id, lk->sends);
-            lk->awaiting_ack = 0;
-            lk->txseq ^= 1;
-            lk->txq_head = (lk->txq_head + 1) % lk->txq_cap;
-            lk->txq_count--;
-            tx_kick(lk, now);
-        } else {
-            send_data(lk, &lk->txq[lk->txq_head]);
-            lk->sends++;
-            lk->retry_at = now + LK_RETRY_MS;
-            logmsg(2, "link %d: resend %d", lk->id, lk->sends);
+        /* The peer gets the message however long it takes: dropping it would
+           leave a program waiting, and flip the seq behind the peer's back.  A polled peer may be
+           away for any time, and does not end its request at a new boot id. */
+        if (!(lk->peer_flags & LK_HF_POLLED) && now >= lk->tx_since + (uint64_t)cfg.silence * 1000) {
+            link_restart(lk, "no ACK, message dropped", now);
+            return;
         }
+        send_data(lk, &lk->txq[lk->txq_head]);
+        lk->sends++;
+        lk->retry_at = now + (lk->sends < LK_MAXSENDS ? LK_RETRY_MS : LK_SLOW_MS);
+        logmsg(lk->sends == LK_MAXSENDS ? 1 : 2, "link %d: resend %d", lk->id, lk->sends);
     }
     if (lk->peer_known && !(lk->peer_flags & LK_HF_POLLED) && now >= lk->ping_at) {
-        if (lk->pings >= LK_MAXPINGS) {
-            logmsg(0, "link %d: peer silent for %d s, treating it as gone", lk->id,
+        if (lk->pings++ == LK_MAXPINGS && !lk->restart)
+            logmsg(0, "link %d: peer silent for %d s, waiting for it", lk->id,
                    (int)((now - lk->last_rx) / 1000));
-            lk->peer_known = 0;
-            lk->hello_ok = 0;
-            lk->hello_at = now;
-            link_reset(lk, "peer silent");
-            if (lk->is_uplink)
-                ether_uplink_reset(lk);
-            lk->pings = 0;
-            lk->ping_at = now + LK_IDLE_MS;
-        } else {
-            send_frame(lk, FT_PING, 0, NULL, 0);
-            lk->pings++;
-            lk->ping_at = now + LK_IDLE_MS;
-        }
+        send_frame(lk, FT_PING, 0, NULL, 0);
+        lk->ping_at = now + LK_IDLE_MS;
     }
 }
 
 uint64_t link_next_deadline(struct link *lk)
 {
     uint64_t d = UINT64_MAX;
-    if (!lk->hello_ok && lk->hello_at < d)
+    if (lk->rx_held || lk->tx_hold)
+        return 0; /* link_run has work left */
+    if (!lk->hello_ok && lk->restart != LK_RS_SILENT && lk->hello_at < d)
         d = lk->hello_at;
     if (lk->awaiting_ack && lk->retry_at < d)
         d = lk->retry_at;

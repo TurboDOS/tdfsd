@@ -31,6 +31,7 @@ drive B = /srv/tdos/B
 # Multiple tdfsd servers on one Ethernet segment:
 #controller = yes               # yes = segment controller (default), no = member
 #probe      = 3                 # controller startup HELLO probes (500 ms apart)
+#silence    = 120               # seconds a silent machine keeps its open files and locks
 #local_node = 0x0201            # member's second circuit for local TCP/serial links
 
 # Network addresses (docs/link-protocol.md, "Addressing"). Every machine is

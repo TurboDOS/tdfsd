@@ -6,6 +6,7 @@ through the controller, UNREACH session cleanup, and member second circuit.
 """
 import os
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -322,6 +323,48 @@ mac = 02:00:54:44:01:02
         finally:
             s1.close()
             s2.close()
+
+    def test_paused_tdfsd_is_found_again(self):
+        """The member, then the controller, stands still for longer than the
+        other waits; machines reach the member's files again afterwards."""
+        port, group = free_udp_port(), "230.0.0.1"
+        d_memb = os.path.join(self.tmp, "membP")
+        os.makedirs(d_memb)
+        with open(os.path.join(d_memb, "MEMB.TXT"), "wb") as f:
+            f.write(b"from member\r\n")
+        p_ctrl, _ = self.spawn("ctrlP", f"""
+listen = none
+node = 0x0101
+sysdir = {self.tmp}
+ether = mcast:{group}:{port}
+mac = 02:00:54:44:01:01
+probe = 1
+""")
+        time.sleep(0.8)
+        p_memb, _ = self.spawn("membP", f"""
+listen = none
+controller = no
+node = 0x0102
+sysdir = {self.tmp}
+drive A = {d_memb}
+ether = mcast:{group}:{port}
+mac = 02:00:54:44:01:02
+""")
+        time.sleep(1.5)
+        for n, proc in enumerate((None, p_memb, p_ctrl)):
+            if proc:
+                proc.send_signal(signal.SIGSTOP)
+                time.sleep(12)
+                proc.send_signal(signal.SIGCONT)
+                time.sleep(4)
+            s = McastSlave(group, port, bytes([0x52, 0x54, 0, 0, 0x20, n]))
+            try:
+                _, _, node = s.connect()
+                for _ in range(3):  # leaves the links on either sequence bit
+                    r = s.request(open_msg("MEMB.TXT", did=0x0102, sid=node, readonly=True))
+                    self.assertEqual(r[11], 0x00, "after the pause of " + ("nobody", "the member", "the controller")[n])
+            finally:
+                s.close()
 
     def test_member_second_circuit(self):
         eport = free_udp_port()
