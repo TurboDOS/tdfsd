@@ -225,6 +225,14 @@ driver reports that node as crashed (A = -1, DE/DX = the node), so TurboDOS
 on each machine ends requests still waiting on it and cleans up after it.
 UNREACH is not acknowledged.
 
+A version 3 peer may send UNREACH too. The master of PC SMP TurboDOS
+(`pcsmp/` in TurboDOS86) does so for the node of an application processor
+that it starts again. tdfsd then drops what it keeps for that node on that
+link: sessions, open files, locks and current directories. Without it the
+node would come back in the directory it was in, and its master would look
+for `OSSLAVEx.SYS` there. T-function 0 does not do this: it ends one
+process, and the current directories belong to the node.
+
 tdfsd keys its own sessions by link as well as by originator, so private
 links may all keep using `0x0100`.
 
