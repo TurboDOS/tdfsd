@@ -31,7 +31,8 @@ scripts/sysgen.sh /path/to/sysgen/tools build U   # OSSLAVEU.SYS (PXE)
 for s in Q N E V W U; do scripts/build-boot.sh build $s; done   # boot images
 ```
 
-sysgen.sh needs the TurboDOS tools and the emu2 emulator (see the README,
+The tools directory for sysgen.sh comes from `build/build-dist.sh` in the
+TurboDOS86 repository; both need the emu2 emulator (see the README,
 "Building"). Copy each `OSSLAVEx.SYS` you use into tdfsd's `sysdir`.
 
 The examples share this base config, `/srv/tdos/tdfsd.conf`:
