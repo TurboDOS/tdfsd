@@ -29,7 +29,7 @@ static const char *tfn_names[] = {
     [29] = "de-spool mode", [30] = "queue print file", [32] = "network list out",
     [33] = "remote console", [41] = "user function", [42] = "reorganize directory",
     [44] = "open shared", [45] = "make shared", [46] = "lock region", [47] = "unlock region",
-    [48] = "get file length", [49] = "set file length",
+    [48] = "set file length", [49] = "get file length",
 };
 
 const char *fn_name(int tfn, int fn)
