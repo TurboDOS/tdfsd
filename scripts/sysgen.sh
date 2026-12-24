@@ -8,9 +8,9 @@
 # (CKTNE2), V the virtio-net one (CKTVIO). The modules assembled are the turbodos/*.A files that
 # OSSLAVEx.GEN names.
 #
-# TOOLDIR must hold TASM.CMD, TLINK.CMD, PACKAGE.CMD, the distribution .O
-# modules with the same serial origin as TLINK (see the emu2 notes on RS16),
-# and STDSLAVE.PKG (from the TurboDOS86 repository, pkg/). Set EMU to the
+# TOOLDIR is the output of build/build-dist.sh in the TurboDOS86 repository:
+# TASM.CMD, TLINK.CMD, PACKAGE.CMD, the TurboDOS modules (.O), assembled from
+# source with the serial origin of TLINK, and STDSLAVE.PKG. Set EMU to the
 # emu2 binary if it is not on PATH. The result is OUTDIR/OSSLAVEx.SYS
 # (default build/).
 set -e

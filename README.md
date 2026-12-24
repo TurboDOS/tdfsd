@@ -231,13 +231,16 @@ as before.
 ```sh
 make                                  # tdfsd
 scripts/build-boot.sh                 # build/tdosboot.img (needs nasm)
-EMU=/path/to/emu2 scripts/sysgen.sh /path/to/tools   # build/OSSLAVEQ.SYS
+export EMU=/path/to/emu2
+TOOLS=/path/to/cmds /path/to/TurboDOS86/build/build-dist.sh /tmp/dist   # TurboDOS modules
+scripts/sysgen.sh /tmp/dist           # build/OSSLAVEQ.SYS
 ```
 
 `sysgen.sh` runs TurboDOS `TASM`, `PACKAGE` and `TLINK` under the
-emu2-cpm86 emulator. The tools directory needs `TASM.CMD`, `TLINK.CMD`,
-`PACKAGE.CMD`, the distribution `.O` modules reserialized to TLINK's origin
-(the origin 0x18 set), and `pkg/STDSLAVE.PKG` from the TurboDOS86 repository.
+emu2-cpm86 emulator. Its tools directory is made by `build/build-dist.sh` in the
+[TurboDOS86](https://github.com/TurboDOS/TurboDOS86) repository, which assembles
+the TurboDOS modules from source. That script needs only `TASM.CMD`,
+`TLINK.CMD` and `PACKAGE.CMD`, in the directory `TOOLS`.
 
 ## Running
 
