@@ -906,6 +906,21 @@ class FsTest(unittest.TestCase):
             self.assertEqual(self.fatdir(1), (0, b"\\" + d.replace(b"/", b"\\")), d)
         self.assertEqual(self.fatdir(0, b"/")[0], 0)
 
+    def test_unreach_forgets_the_node(self):
+        """A master sends UNREACH for a CPU of its own that it starts again"""
+        def on(oid, sub, path=b""):
+            body = bytearray([0, 41, 0x10, 0, 0, sub, 0, 0x20]) + path.ljust(128, b"\0")
+            r = self.p.request(P.message(oid=oid, fcd=0x50, body=body))
+            return r[M_AL], bytes(r[0x13:]).split(b"\0")[0]
+
+        os.makedirs(os.path.join(self.a, "GONE"))
+        for oid in (0x0201, 0x0202):
+            self.assertEqual(on(oid, 1, b"/GONE")[0], 0)
+            self.assertEqual(on(oid, 2), (0, b"\\GONE"))
+        self.p.send(P.UNREACH, 0, bytes([0x01, 0x02]))
+        self.assertEqual(on(0x0201, 2), (0, b"\\"))
+        self.assertEqual(on(0x0202, 2), (0, b"\\GONE"))
+
     def test_queue_validate_only(self):
         f = fcb("????????.???")
         body = bytearray([0, 30, 0, 0, 0, 0xFF, 0, 0x20]) + f  # BL = -1: check only
