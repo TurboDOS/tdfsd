@@ -133,8 +133,7 @@ Building the TurboDOS side needs tools that are not in this repository:
 * `scripts/sysgen.sh TOOLDIR build {Q|N|V}` runs TASM.CMD, TLINK.CMD and
   PACKAGE.CMD under the emu2-cpm86 emulator. Set `EMU=/path/to/emu2`.
   TOOLDIR is the output of `build/build-dist.sh` in TurboDOS86: the TurboDOS
-  modules assembled from source, stamped to match TLINK (origin 0x18), and
-  STDSLAVE.PKG. OUTDIR must be an absolute path.
+  modules assembled from source, and STDSLAVE.PKG. OUTDIR must be an absolute path.
 * `scripts/build-boot.sh build {Q|N|V|E|W}` needs nasm. Q is
   `tdosboot.img`. N and V are the serial-boot images for those systems. E is
   BOOTNE and W is BOOTVE.
