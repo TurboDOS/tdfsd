@@ -778,6 +778,9 @@ class FsTest(unittest.TestCase):
         self.assertEqual(struct.unpack("<I", r[M_REC:M_REC + 4])[0], 1000)
         self.assertEqual(self.tcall(48, fa, rec=struct.pack("<I", 777), opr=1)[0], 0)
         self.assertEqual(os.path.getsize(os.path.join(self.a, "reg.dat")), 777)
+        with open(os.path.join(self.tmp, "tdfsd.log")) as f:
+            names = [l.split(": ", 1)[1][:19] for l in f if ": T48 " in l or ": T49 " in l]
+        self.assertEqual(names[-2:], ["T49 get file length", "T48 set file length"])
         fa[5] &= 0x7F
         fb[5] &= 0x7F
         self.call(16, fa, opr=1)
