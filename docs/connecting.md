@@ -1,7 +1,8 @@
 # Connecting a TurboDOS slave to tdfsd
 
-A slave can reach tdfsd in three ways: a serial link, an NE2000 Ethernet card
-or a virtio-net card. Section 4 covers a Z80 TurboDOS master on RomWBW,
+A slave can reach tdfsd in four ways: a serial link, an NE2000 Ethernet card,
+a virtio-net card, or any network card whose boot ROM can start the PC over
+PXE. Section 5 covers a Z80 TurboDOS master on RomWBW,
 which reaches tdfsd over a serial link. Each way has its own system file and boot image. One
 tdfsd can serve all of them at once, because every boot loader asks for its
 own system file by suffix.
@@ -13,8 +14,10 @@ own system file by suffix.
 | NE2000, Ethernet boot | `OSSLAVEN.SYS` | `tdosbootE.img` | NE2000 | `isapc` |
 | virtio-net | `OSSLAVEV.SYS` | `tdosbootV.img` | serial | `pc` |
 | virtio-net, virtio boot | `OSSLAVEV.SYS` | `tdosbootW.img` | virtio-net | `pc` |
+| PXE | `OSSLAVEU.SYS` | `bootund.0` (from a TFTP server) | the card's boot ROM | `pc` |
 
-In every case COM1 is the TurboDOS console. The slave boots to the `0A}`
+COM1 is the TurboDOS console, except with PXE, where it is the PC's screen
+and keyboard. The slave boots to the `0A}`
 prompt, and A: is the first `drive` line of the config.
 
 ## Building the pieces
@@ -24,7 +27,8 @@ make                                          # tdfsd
 scripts/sysgen.sh /path/to/sysgen/tools build Q   # OSSLAVEQ.SYS (serial)
 scripts/sysgen.sh /path/to/sysgen/tools build N   # OSSLAVEN.SYS (NE2000)
 scripts/sysgen.sh /path/to/sysgen/tools build V   # OSSLAVEV.SYS (virtio-net)
-for s in Q N E V W; do scripts/build-boot.sh build $s; done   # boot images
+scripts/sysgen.sh /path/to/sysgen/tools build U   # OSSLAVEU.SYS (PXE)
+for s in Q N E V W U; do scripts/build-boot.sh build $s; done   # boot images
 ```
 
 sysgen.sh needs the TurboDOS tools and the emu2 emulator (see the README,
@@ -34,7 +38,7 @@ The examples share this base config, `/srv/tdos/tdfsd.conf`:
 
 ```
 node     = 0x0101
-sysdir   = /srv/tdos/sys          # OSSLAVEQ.SYS, OSSLAVEN.SYS, OSSLAVEV.SYS
+sysdir   = /srv/tdos/sys          # the OSSLAVEx.SYS files
 sysdrive = A
 drive A  = /srv/tdos/A            # TurboDOS commands
 drive B  = /srv/tdos/B
@@ -145,9 +149,25 @@ MAC address. The machine needs an NE2000-compatible card at I/O 0x300 in
 are not IP and are not routed. Boot it from a floppy that holds
 `tdosbootE.img`. If the card is at another address, change the NEBASE patch
 word at offset 2038 of `bootserE.bin` and NEBASE in CKTNE2.
-Several slaves can share the segment. Run only one tdfsd on it: a slave
-broadcasts its first HELLO and uses whichever server answers last. This has been
+Several slaves can share the segment. This has been
 tested on QEMU's `lo` and `ne2k_isa` only, not yet on real hardware.
+
+Several tdfsd can share the segment too, but exactly one of them is the
+controller (the default), which answers the slaves. Give each of the others
+`controller = no` and a `node` of its own:
+
+```
+controller = no
+node       = 0x0102
+ether      = eth0
+listen     = none
+drive C    = /srv/tdos/C
+```
+
+A slave uses such a server's drives when its `.PAR` file names that node in
+DSKAST. A second controller finds the first one when it starts, and exits.
+See "Multiple servers on one Ethernet segment" in
+[link-protocol.md](link-protocol.md).
 
 ## 3. virtio-net (QEMU only)
 
@@ -189,7 +209,38 @@ loader keeps its rings at 0x70000-0x7FFFF and its buffers at
 rings take room for 1024-entry queues, the size QEMU 10 gives a legacy
 virtio-net device.
 
-## 4. A Z80 TurboDOS master on RomWBW (RC2014, SC126)
+## 4. Network boot (PXE)
+
+`OSSLAVEU.SYS` uses the UNDI driver in the network card's boot ROM (CKTUND),
+so it works with any card that can start the PC over PXE. The PC must boot
+in BIOS (legacy, CSM) mode, not UEFI.
+
+A DHCP server and a TFTP server have to hand out `bootund.0`; tdfsd is
+neither. dnsmasq can do both, on a network that has no DHCP server yet:
+
+```
+interface=eth0
+dhcp-range=192.0.2.100,192.0.2.150,12h
+enable-tftp
+tftp-root=/srv/tftp
+dhcp-boot=bootund.0
+```
+
+Copy `build/bootund.0` to the TFTP directory. If the network already has a
+DHCP server, don't start a second one: set the boot file and the TFTP
+server's address there. After the boot ROM has loaded `bootund.0`, everything
+else goes to tdfsd directly in raw Ethernet frames, so the config needs the
+interface (and tdfsd needs CAP_NET_RAW, see section 2):
+
+```
+ether = eth0
+```
+
+`scripts/build-boot.sh build P` makes `bootsmp.0`, which loads
+`OSSLAVEP.SYS`, the multi-CPU system. It is built in TurboDOS86, see
+`pcsmp/README.md` there.
+
+## 5. A Z80 TurboDOS master on RomWBW (RC2014, SC126)
 
 The [TurboDOS/RomWBW](https://github.com/TurboDOS/RomWBW) drivers include
 WBWNET, a Z80 TurboDOS 1.43 network master for RomWBW boards. It is not a
@@ -241,8 +292,8 @@ ether  = udp:127.0.0.1:7011
 #tty   = /dev/ttyS0 115200
 ```
 
-With `sysdir` holding all three system files, one tdfsd serves serial,
-NE2000 and virtio slaves side by side. tdfsd supports up to 4 `ether` lines
+With `sysdir` holding all the system files, one tdfsd serves serial,
+NE2000, virtio and PXE slaves side by side (PXE on the real interface). tdfsd supports up to 4 `ether` lines
 and 8 `tty` lines.
 
 ## Speed
