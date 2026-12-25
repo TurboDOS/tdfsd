@@ -764,6 +764,9 @@ static void put_token(uint8_t *fcb, struct handle *h)
     fcb[F_D0 + 5] = h->gen >> 8;
     fcb[F_D0 + 6] = (uint8_t)h->user;
     fcb[F_D0 + 7] = (uint8_t)(h->acc | h->deny << 2 | h->mode);
+    for (int k = 0; k < 4; k++)
+        fcb[F_D0 + 8 + k] = (uint8_t)(h->ino >> (8 * k));
+    fcb[F_D0 + 12] = strchr(h->path + strlen(cfg.drive[h->drv]) + 1, '/') && !h->user;
 }
 
 /* mode byte as kept in the token: access (bits 0-1), deny (2-3), flags */
@@ -851,18 +854,53 @@ static struct handle *handle_new(struct link *lk, struct session *s, const char 
     return h;
 }
 
+static uint32_t token_ino(const uint8_t *fcb)
+{
+    return fcb[F_D0 + 8] | fcb[F_D0 + 9] << 8 | fcb[F_D0 + 10] << 16 | (uint32_t)fcb[F_D0 + 11] << 24;
+}
+
+/* Is PATH the file that the token in the FCB was made for? */
+static int token_fits(const uint8_t *fcb, const char *path)
+{
+    struct stat st;
+    return !stat(path, &st) && S_ISREG(st.st_mode) && (uint32_t)st.st_ino == token_ino(fcb);
+}
+
+/* Look for the token's file in the directories under DIR.  LEFT limits how
+ * many are read, because every other client waits meanwhile. */
+static int token_search(const uint8_t *fcb, const char *want, char *dir, size_t n, int depth, int *left)
+{
+    DIR *d = depth > 16 || --*left < 0 ? NULL : opendir(dir);
+    if (!d)
+        return -1;
+    size_t len = strlen(dir);
+    struct dirent *e;
+    int rc = -1;
+    while (rc && (e = readdir(d))) {
+        struct stat st;
+        if (e->d_name[0] == '.' || snprintf(dir + len, n - len, "/%s", e->d_name) >= (int)(n - len))
+            continue;
+        if (!strcasecmp(e->d_name, want) && token_fits(fcb, dir))
+            rc = 0;
+        else if (e->d_type == DT_DIR || (e->d_type == DT_UNKNOWN && !lstat(dir, &st) && S_ISDIR(st.st_mode)))
+            rc = token_search(fcb, want, dir, n, depth + 1, left);
+    }
+    closedir(d);
+    if (rc)
+        dir[len] = 0;
+    return rc;
+}
+
 /* A requester may keep its old token and send it every time (a DOS client
  * after a restart of tdfsd).  This finds the handle that its first request
  * reopened, so that the file isn't opened again for each one. */
-static struct handle *byname_handle(struct link *lk, struct session *s, const char *path, uint8_t mode)
+static struct handle *byname_handle(struct link *lk, struct session *s, int drv, uint32_t ino, uint8_t mode)
 {
-    struct stat st;
-    if (!s || stat(path, &st))
+    if (!s)
         return NULL;
     for (int i = 0; i < NHANDLES; i++) {
         struct handle *h = &handles[i];
-        if (h->used && h->byname == (mode | 0x100) && h->dev == st.st_dev && h->ino == st.st_ino &&
-            h->link == lk->id && !memcmp(h->sess, s->key, 5))
+        if (h->used && h->byname == (mode | 0x100) && h->drv == drv && (uint32_t)h->ino == ino && h->link == lk->id && !memcmp(h->sess, s->key, 5))
             return h;
     }
     return NULL;
@@ -877,13 +915,31 @@ static struct handle *fcb_handle(struct link *lk, struct session *s, uint8_t *fc
         h->lru = ++lru_clock;
         return h;
     }
+    int is_token = fcb[F_D0] == TOKEN0 && fcb[F_D0 + 1] == TOKEN1;
+    uint8_t mode = is_token ? fcb[F_D0 + 7] : (ACC_R | ACC_W);
+    if (is_token && (h = byname_handle(lk, s, drv, token_ino(fcb), mode)) != NULL) {
+        h->lru = ++lru_clock;
+        put_token(fcb, h);
+        return h;
+    }
     char path[PATH_MAX];
     int guser;
-    if (find_open(drv, user, cwd, fcb + 1, path, sizeof(path), &guser))
+    int gone = find_open(drv, user, cwd, fcb + 1, path, sizeof(path), &guser);
+    if (is_token && (gone || !token_fits(fcb, path)) && fcb[F_D0 + 12] != 1) {
+        /* not in a directory: don't take a namesake in the current one */
+        gone = find_open(drv, user, "", fcb + 1, path, sizeof(path), &guser);
+    } else if (is_token && (gone || !token_fits(fcb, path))) {
+        /* opened in a directory (FATDIR) that isn't the current one now */
+        int left = 10000;
+        char want[16];
+        guser = 0;
+        snprintf(path, sizeof(path), "%s", cfg.drive[drv]);
+        gone = name11_to_host(fcb + 1, want) ? token_search(fcb, want, path, sizeof(path), 0, &left) : -1;
+    }
+    if (gone)
         return NULL;
-    uint8_t mode = fcb[F_D0] == TOKEN0 && fcb[F_D0 + 1] == TOKEN1 ? fcb[F_D0 + 7] : (ACC_R | ACC_W);
-    h = byname_handle(lk, s, path, mode);
-    if (h) {
+    struct stat st;
+    if (!stat(path, &st) && (h = byname_handle(lk, s, drv, (uint32_t)st.st_ino, mode)) != NULL) {
         h->lru = ++lru_clock;
         put_token(fcb, h);
         return h;
@@ -1205,16 +1261,16 @@ static int c_close(struct rq *q)
             handle_close(h);
         return 0;
     }
-    char path[PATH_MAX];
-    int guser;
-    if (drive_ok(q->drv) && !has_wild(fcb + 1) && find_open(q->drv, q->user, q->cwd, fcb + 1, path, sizeof(path), &guser) == 0) {
-        if (fcb[F_D0] == TOKEN0 && fcb[F_D0 + 1] == TOKEN1 && !(fcb[5] & 0x80)) {
-            h = byname_handle(q->lk, q->s, path, fcb[F_D0 + 7]);
-            if (h)
-                handle_close(h);
-        }
+    if (fcb[F_D0] == TOKEN0 && fcb[F_D0 + 1] == TOKEN1 &&
+        (h = byname_handle(q->lk, q->s, q->drv, token_ino(fcb), fcb[F_D0 + 7])) != NULL) {
+        if (!(fcb[5] & 0x80))
+            handle_close(h);
         return 0;
     }
+    char path[PATH_MAX];
+    int guser;
+    if (drive_ok(q->drv) && !has_wild(fcb + 1) && find_open(q->drv, q->user, q->cwd, fcb + 1, path, sizeof(path), &guser) == 0)
+        return 0;
     return 0xFF;
 }
 
