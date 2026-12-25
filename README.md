@@ -93,7 +93,10 @@ with Ethernet boot) are done.
   free space from `statvfs` (capped at 128 MB, the most a 2K-block TurboDOS
   disk can hold).
 * Open files are tracked by a token tdfsd stores in the FCB allocation map.
-  After a tdfsd restart an old token reopens the file by name.
+  After a tdfsd restart an old token reopens the file by name, once: a
+  client that keeps sending the old token gets the same handle.
+  The token holds the inode number, so a file that was opened in a
+  directory (FATDIR) is found there again and not taken for a namesake.
 
 ### FIFO files
 

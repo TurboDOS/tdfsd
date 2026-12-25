@@ -396,6 +396,39 @@ class FsTest(unittest.TestCase):
         self.assertEqual(al, 0)
         self.assertEqual(r[M_REC:M_REC + 128], b"q" * 128)
 
+    def test_stale_token_sent_again_opens_once(self):
+        """A DOS client keeps the FCB it opened with, also after a restart"""
+        fds = "/proc/%d/fd" % self.proc.pid
+        self.host("STALE2.TXT", b"q" * 256)
+        al, f, r = self.call(15, fcb("STALE2.TXT"))
+        f[20] ^= 0xFF
+        before = len(os.listdir(fds))
+        for i in range(600):
+            al, g, r = self.call(33, bytearray(f))
+            self.assertEqual((al, r[M_REC:M_REC + 128]), (0, b"q" * 128), i)
+        self.assertEqual(len(os.listdir(fds)), before + 1)
+        self.assertEqual(self.call(16, bytearray(f))[0], 0)
+        self.assertEqual(len(os.listdir(fds)), before)
+
+    def test_stale_token_of_a_file_in_a_directory(self):
+        self.host("NAME.TXT", b"r" * 128)
+        self.host("NEST/DEEP/NAME.TXT", b"d" * 128)
+        self.host("OTHER/NAME.TXT", b"o" * 128)
+        self.assertEqual(self.fatdir(0, b"/")[0], 0)
+        root = self.call(15, fcb("NAME.TXT"))[1]
+        self.assertEqual(self.fatdir(0, b"/NEST/DEEP")[0], 0)
+        deep = self.call(15, fcb("NAME.TXT"))[1]
+        for f in (root, deep):
+            f[20] ^= 0xFF
+        self.assertEqual(self.fatdir(0, b"/OTHER")[0], 0)
+        for f, want in ((deep, b"d"), (root, b"r"), (deep, b"d")):
+            al, g, r = self.call(33, bytearray(f))
+            self.assertEqual((al, r[M_REC:M_REC + 128]), (0, want * 128))
+        os.unlink(os.path.join(self.a, "NEST/DEEP/NAME.TXT"))
+        self.assertEqual(self.call(16, bytearray(deep))[0], 0)
+        self.assertEqual(self.call(33, bytearray(deep))[0], 0xFF)     # gone, not its namesake
+        self.assertEqual(self.fatdir(0, b"/")[0], 0)
+
     # ---- T-functions --------------------------------------------------------
 
     def test_load_file(self):
