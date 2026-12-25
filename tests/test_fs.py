@@ -396,6 +396,20 @@ class FsTest(unittest.TestCase):
         self.assertEqual(al, 0)
         self.assertEqual(r[M_REC:M_REC + 128], b"q" * 128)
 
+    def test_stale_token_sent_again_opens_once(self):
+        """A DOS client keeps the FCB it opened with, also after a restart"""
+        fds = "/proc/%d/fd" % self.proc.pid
+        self.host("STALE2.TXT", b"q" * 256)
+        al, f, r = self.call(15, fcb("STALE2.TXT"))
+        f[20] ^= 0xFF
+        before = len(os.listdir(fds))
+        for i in range(600):
+            al, g, r = self.call(33, bytearray(f))
+            self.assertEqual((al, r[M_REC:M_REC + 128]), (0, b"q" * 128), i)
+        self.assertEqual(len(os.listdir(fds)), before + 1)
+        self.assertEqual(self.call(16, bytearray(f))[0], 0)
+        self.assertEqual(len(os.listdir(fds)), before)
+
     # ---- T-functions --------------------------------------------------------
 
     def test_load_file(self):

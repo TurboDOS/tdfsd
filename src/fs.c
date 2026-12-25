@@ -30,6 +30,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
@@ -83,6 +84,7 @@ struct handle {
     uint8_t acc, deny, mode;
     int wlock;    /* permissive: this open has written */
     int all_lock; /* C42 all-inclusive lock */
+    int byname;   /* reopened for a stale token: its mode byte + 100h */
     int fifo;     /* attribute f1: C20/C21 take and append records */
     struct lock *locks;
     int nlocks, caplocks;
@@ -840,10 +842,30 @@ static struct handle *handle_new(struct link *lk, struct session *s, const char 
         }
     }
     *h = n;
+    if (!gen_counter) /* a token from before a restart must not fit a new handle */
+        if (getrandom(&gen_counter, sizeof(gen_counter), GRND_NONBLOCK) < 0)
+            gen_counter = (uint16_t)time(NULL);
     h->gen = ++gen_counter;
     h->lru = ++lru_clock;
     snprintf(h->path, sizeof(h->path), "%s", path);
     return h;
+}
+
+/* A requester may keep its old token and send it every time (a DOS client
+ * after a restart of tdfsd).  This finds the handle that its first request
+ * reopened, so that the file isn't opened again for each one. */
+static struct handle *byname_handle(struct link *lk, struct session *s, const char *path, uint8_t mode)
+{
+    struct stat st;
+    if (!s || stat(path, &st))
+        return NULL;
+    for (int i = 0; i < NHANDLES; i++) {
+        struct handle *h = &handles[i];
+        if (h->used && h->byname == (mode | 0x100) && h->dev == st.st_dev && h->ino == st.st_ino &&
+            h->link == lk->id && !memcmp(h->sess, s->key, 5))
+            return h;
+    }
+    return NULL;
 }
 
 /* The handle for an open FCB: its token, or a reopen by name when the
@@ -860,8 +882,15 @@ static struct handle *fcb_handle(struct link *lk, struct session *s, uint8_t *fc
     if (find_open(drv, user, cwd, fcb + 1, path, sizeof(path), &guser))
         return NULL;
     uint8_t mode = fcb[F_D0] == TOKEN0 && fcb[F_D0 + 1] == TOKEN1 ? fcb[F_D0 + 7] : (ACC_R | ACC_W);
+    h = byname_handle(lk, s, path, mode);
+    if (h) {
+        h->lru = ++lru_clock;
+        put_token(fcb, h);
+        return h;
+    }
     h = handle_new(lk, s, path, drv, guser, mode, 0);
     if (h) {
+        h->byname = mode | 0x100;
         put_token(fcb, h);
         logmsg(2, "reopened %s by name", path);
     }
@@ -1178,8 +1207,14 @@ static int c_close(struct rq *q)
     }
     char path[PATH_MAX];
     int guser;
-    if (drive_ok(q->drv) && !has_wild(fcb + 1) && find_open(q->drv, q->user, q->cwd, fcb + 1, path, sizeof(path), &guser) == 0)
+    if (drive_ok(q->drv) && !has_wild(fcb + 1) && find_open(q->drv, q->user, q->cwd, fcb + 1, path, sizeof(path), &guser) == 0) {
+        if (fcb[F_D0] == TOKEN0 && fcb[F_D0 + 1] == TOKEN1 && !(fcb[5] & 0x80)) {
+            h = byname_handle(q->lk, q->s, path, fcb[F_D0 + 7]);
+            if (h)
+                handle_close(h);
+        }
         return 0;
+    }
     return 0xFF;
 }
 
