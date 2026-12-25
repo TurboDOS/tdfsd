@@ -94,6 +94,12 @@ reply) and reply (carrying the ACK of the request).
   seq" to none and its transmit seq to 0, and discards any DATA frame it was
   retrying. tdfsd drops every session of that link; the TurboDOS driver
   reports the peer as crashed once.
+* tdfsd ignores DATA on a new link until the peer's HELLO has come, for at most
+  1.5 seconds. After a restart of tdfsd such a frame is a request from before,
+  sent again. The driver sends it once more after the crash report; an answer
+  that came before the report would be taken as the answer to a later request,
+  and a program would read the wrong records. A boot loader that does not
+  answer HELLO is served after that time.
 * The boot loader BOOTSER sends HELLO too, with its own boot id, so the
   operating system that follows it is seen as a restart.
 

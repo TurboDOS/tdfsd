@@ -81,6 +81,24 @@ class TdfsdTest(ServerTest):
         self.assertEqual(pl, pl2)
         q.close()
 
+    def test_data_before_hello(self):
+        """After a restart of tdfsd the driver sends its request again before
+        it has seen our HELLO: no answer until it has."""
+        msg = P.message(pid=0, oid=0, opr=0, body=b"Q")
+        q = P.Peer(self.port)
+        q.send(P.DATA, 0, msg)
+        q.expect(P.HELLO)
+        self.assertIsNone(q.recv_frame(timeout=0.4, auto=False))
+        q.hello(seq=1)
+        self.assertIsNone(q.recv_frame(timeout=0.2, auto=False))
+        self.assertEqual(len(q.request(msg)), 139)
+        q.close()
+        # a boot loader that knows no HELLO
+        q = P.Peer(self.port)
+        time.sleep(1.6)
+        self.assertEqual(len(q.request(msg)), 139)
+        q.close()
+
     def test_piggyback_ack(self):
         """Version 2 peer: the reply DATA carries the ACK of the request, and
         the next request carries the ACK of the reply; no ACK frames."""

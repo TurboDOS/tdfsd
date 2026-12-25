@@ -196,6 +196,7 @@ void link_free(struct link *lk)
 void link_start(struct link *lk, uint64_t now)
 {
     lk->last_rx = now;
+    lk->started_at = now;
     lk->ping_at = now + LK_IDLE_MS;
     send_hello(lk, 0);
     lk->hello_at = now + LK_HELLO_MS;
@@ -295,6 +296,17 @@ static void link_restart(struct link *lk, const char *why, uint64_t now)
     lk->restart = LK_RS_SILENT;
 }
 
+/* A new link whose peer has not said HELLO yet: when tdfsd itself has just
+   restarted, a DATA frame is a request from before, sent again.  The driver
+   reports the crash when it sees our HELLO and TurboDOS ends the request, but
+   an answer already sent would wait there and be taken as the answer to a
+   later request.  The driver sends it again after its HELLO.  A boot loader
+   may not answer HELLO at all, so this ends after LK_NEW_MS. */
+static int link_new(const struct link *lk, uint64_t now)
+{
+    return !lk->peer_known && !lk->is_uplink && now < lk->started_at + LK_NEW_MS;
+}
+
 static void got_ack(struct link *lk, int seq, uint64_t now)
 {
     if (lk->awaiting_ack && seq == lk->txseq) {
@@ -341,7 +353,7 @@ static void frame_in(struct link *lk, uint64_t now)
 
     switch (type) {
     case FT_DATA:
-        if (lk->restart)
+        if (lk->restart || link_new(lk, now))
             return;
         if (seq & LK_PIGGY)
             got_ack(lk, (seq & LK_PIGGY_SEQ) ? 1 : 0, now);
