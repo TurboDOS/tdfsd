@@ -40,6 +40,7 @@
 #define LK_SLOW_MS 2000    /* between sends after the first LK_MAXSENDS */
 #define LK_FRESH_MS 200    /* input read longer ago than this is read again before a reply goes */
 #define LK_SETTLE_MS 500   /* peer heard again: time its driver gets to hand on what it holds */
+#define LK_NEW_MS 1500     /* new link: DATA before the peer's HELLO is ignored for so long */
 #define LK_TXQ 160 /* starting transmit queue: a 128-record read is queued at once */
 #define LK_TXQ_MAX 16384 /* the queue grows up to this: a load file streams every record */
 
@@ -193,6 +194,7 @@ struct link {
     int peer_known;
     int hello_ok;
     uint64_t hello_at;
+    uint64_t started_at;
     uint64_t last_rx;
     int pings;
     uint64_t ping_at;
