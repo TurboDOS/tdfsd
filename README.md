@@ -224,7 +224,7 @@ as before.
 | `boot/bootser.asm` | boot loader (NASM) |
 | `turbodos/` | TASM sources of the PC modules (`CKTSER` serial, `CKTNE2` NE2000, `CKTVIO` virtio-net), `OSSLAVEQ` / `N` / `V` `.GEN` / `.PAR` |
 | `scripts/` | `build-boot.sh`, `sysgen.sh`, `run-qemu.sh` |
-| `tests/` | `test_link.py` (protocol), `test_fs.py` (file functions), `test_ether.py` (Ethernet transport, UDP and raw on `lo`), `peer.py` (Python requester), `qemu_smoke.py` (boot and restart), `qemu_gate.py` (phase 2 commands in QEMU), `qemu_gate3.py` (build in the slave, two slaves and a lock), `qemu_gate4.py` (printing, serial line), `qemu_gate5.py` (two slaves call each other with T-function 41), `test_route.py` (nodes and routing), `randtest.asm` / `locktest.asm` / `lsttest.asm` / `t41call.asm` (test programs, built with `build-cmd.sh`) |
+| `tests/` | `test_link.py` (protocol), `test_fs.py` (file functions), `test_ether.py` (Ethernet transport, UDP and raw on `lo`), `peer.py` (Python requester), `qemu_smoke.py` (boot and restart), `qemu_gate.py` (phase 2 commands in QEMU), `qemu_gate3.py` (build in the slave, two slaves and a lock), `qemu_gate4.py` (printing, serial line), `qemu_gate5.py` (two slaves call each other with T-function 41), `qemu_gate6.py` (boot id, and a pause of tdfsd), `test_route.py` (nodes and routing), `randtest.asm` / `locktest.asm` / `lsttest.asm` / `t41call.asm` (test programs, built with `build-cmd.sh`) |
 | `docs/link-protocol.md` | link protocol |
 | `AGENTS.md` | notes for coding agents (CLAUDE.md imports it) |
 | `docs/connecting.md` | how to connect a slave: serial, NE2000, virtio-net (configs and QEMU commands) |
