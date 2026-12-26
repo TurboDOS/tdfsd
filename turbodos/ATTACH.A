@@ -93,6 +93,9 @@ OUTSPH:	WORD	0			; output buffer emptied
 INPSPH:	WORD	0			; input available
 	WORD	INPSPH+2
 	WORD	INPSPH+2
+MXINP:	WORD	1			; one waiting reader (one poll node)
+	WORD	MXINP+2
+	WORD	MXINP+2
 INPPOL:	WORD	0,0,&INPLR		; poll nodes (1.43 format)
 TMOPOL:	WORD	0,0,&TMOPLR		; linked while ATCHFLG is set
 ;
@@ -145,12 +148,18 @@ CONIN:	CMP	BYTE IPTR,=0
 	MOV	DL,=1
 	TEST	AL,AL
 	JNZ	GOCON
-	MOV	INPCHN,CH		; nothing yet: wait for either
+	PUSH	CX			; nothing yet: wait for either
+	MOV	BX,&MXINP
+	CALL	WAIT#
+	POP	CX
 	PUSH	CX
+	MOV	INPCHN,CH
 	MOV	DX,&INPPOL
 	CALL	LNKPOL#
 	MOV	BX,&INPSPH
 	CALL	WAIT#
+	MOV	BX,&MXINP
+	CALL	SIGNAL#
 	POP	CX
 	JMPS	CONIN
 ;

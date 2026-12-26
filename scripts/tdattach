@@ -357,7 +357,7 @@ def main():
                     help="tdfsd (default 127.0.0.1:7010)")
     ap.add_argument("-c", "--command", action="append", metavar="LINE",
                     help="type LINE and Return, print what comes until the next prompt; may be repeated")
-    ap.add_argument("-p", "--prompt", default=r"[0-9]+[A-P]\}", metavar="REGEX",
+    ap.add_argument("-p", "--prompt", default=r"[0-9]+[A-P][}>]", metavar="REGEX",
                     help="with -c: what the end of the output looks like when the command is done "
                          "(default %(default)s, the TurboDOS prompt)")
     ap.add_argument("-t", "--timeout", type=float, default=60, metavar="SEC",

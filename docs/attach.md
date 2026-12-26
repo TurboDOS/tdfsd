@@ -49,7 +49,7 @@ machine that connects (`is node 0x0121 (assigned)`); a `peer` line or
 | --- | --- |
 | `-s HOST:PORT` | tdfsd's TCP address (its `listen`), default `127.0.0.1:7010` |
 | `-c LINE` | type LINE and Return, print what comes until the next prompt. May be repeated |
-| `-p REGEX`, `-t SEC` | with `-c`: what a prompt looks like at the end of the output (default the TurboDOS prompt, such as `0A}`), and how long to wait for it (60 s) |
+| `-p REGEX`, `-t SEC` | with `-c`: what a prompt looks like at the end of the output (default the TurboDOS prompt, such as `0A}` or `0C>`), and how long to wait for it (60 s) |
 | `--status` | only say whether somebody is attached, and which node |
 | `-f` | end the session of whoever is attached, then attach |
 | `-e KEY` | the escape key, default `^]` |
@@ -86,7 +86,8 @@ they lock it.
 * The screen from before the attach is not shown. Press Return for a prompt.
 * `-c` types into whatever is running. It is meant for a machine that is at
   the prompt.
-* ATTACH is for 1.43 and later (8086).
+* `ATTACH.A` is for 1.43 and later (8086). The Z80 version is `ATTACH.MAC` in
+  TurboDOS/TurboDOS_Z80.
 * ATTACH.COM of System Manager calls the module only while its menu is closed.
   With this module, 10 seconds in its menu end the session; a larger `ATTTMO`
   gives more time.
