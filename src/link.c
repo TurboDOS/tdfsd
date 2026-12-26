@@ -160,12 +160,33 @@ void link_send_hello(struct link *lk, int seq)
     send_hello(lk, (uint8_t)seq);
 }
 
+/* Take the messages from a node that has gone out of the transmit queue. The
+   one that waits for its ACK stays: the peer may have it already. */
+static void txq_drop_node(struct link *lk, uint16_t node)
+{
+    int keep = 0;
+    for (int i = 0; i < lk->txq_count; i++) {
+        const struct txmsg *m = &lk->txq[(lk->txq_head + i) % lk->txq_cap];
+        if ((m->data[M_SID] | (m->data[M_SID + 1] << 8)) == node && !(i == 0 && lk->awaiting_ack))
+            continue;
+        if (keep != i)
+            lk->txq[(lk->txq_head + keep) % lk->txq_cap] = *m;
+        keep++;
+    }
+    if (keep < lk->txq_count)
+        logmsg(1, "link %d: %d messages from node 0x%04X dropped", lk->id, lk->txq_count - keep, node);
+    lk->txq_count = keep;
+}
+
 /* Tell a version 3 peer that a node is gone; its driver reports that node
-   as crashed, which ends any request waiting on it. */
+   as crashed, which ends any request waiting on it. UNREACH overtakes the
+   queue, so answers from that node still in it must not follow: the peer
+   could take one for the answer to a later request. */
 void link_send_unreach(struct link *lk, uint16_t node)
 {
     if (lk->peer_version < 3)
         return;
+    txq_drop_node(lk, node);
     uint8_t p[2] = {node & 0xFF, node >> 8};
     send_frame(lk, FT_UNREACH, 0, p, 2);
 }

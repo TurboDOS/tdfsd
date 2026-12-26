@@ -229,7 +229,10 @@ When a link with a node goes away (disconnect, restart, silence), tdfsd
 sends UNREACH for that node to every other version 3 peer with a node. The
 driver reports that node as crashed (A = -1, DE/DX = the node), so TurboDOS
 on each machine ends requests still waiting on it and cleans up after it.
-UNREACH is not acknowledged.
+UNREACH is not acknowledged, so it overtakes the messages that still wait to
+be sent to that peer. tdfsd takes those from the lost node out of the queue
+first: an old answer after UNREACH could be taken for the answer to a later
+request. One message may already be on its way and still arrive.
 
 A version 3 peer may send UNREACH too. The master of PC SMP TurboDOS
 (`pcsmp/` in TurboDOS86) does so for the node of an application processor

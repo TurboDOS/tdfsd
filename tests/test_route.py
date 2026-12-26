@@ -245,6 +245,31 @@ class RouteTest(unittest.TestCase):
         finally:
             a.close()
 
+    def test_no_old_answers_after_unreach(self):
+        """Answers of a machine that has gone, still queued behind one without
+        its ACK, do not follow UNREACH. Those of other machines do."""
+        a, b, c = (Machine(self.srv.port) for _ in range(3))
+        gone = b.assigned
+        try:
+            def answer(m, n):
+                r = bytearray(tfunc(41, did=a.assigned, sid=m.assigned))
+                r[10] |= 0x80
+                r[14] = n
+                m.send_msg(bytes(r))
+            for n in range(4):      # a acknowledges none of them yet
+                answer(b, n)
+            answer(c, 77)
+            b.close()
+            time.sleep(0.3)
+            got = []
+            while (m := a.recv_msg(1.0)) is not None:
+                got.append((m[4] | m[5] << 8, m[14]))
+            self.assertEqual(a.expect_unreach(), gone)
+            self.assertEqual(got, [(gone, 0), (c.assigned, 77)])
+        finally:
+            a.close()
+            c.close()
+
     def test_silent_server_is_reported(self):
         """A machine that others use gets no long silence: whoever waits for
         its answer is told after the PINGs, and the next request is refused."""
