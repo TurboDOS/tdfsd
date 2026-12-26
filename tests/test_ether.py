@@ -170,6 +170,25 @@ class EtherTest(unittest.TestCase):
         self.assertEqual((fr[0], fr[1]), (ACK, p.txseq))
         self.assertIsNone(p.recv(0.3))
 
+    def test_first_resends_come_soon(self):
+        p = self.make_peer(bytes.fromhex("525400000105"), 0x66778899)
+        p.hello()
+        p.send(DATA, p.txseq, open_msg("HELLO.TXT"))
+        times, seq = [], None
+        while len(times) < 5:  # the reply and four copies, not acknowledged
+            fr = p.recv()
+            self.assertIsNotNone(fr)
+            if fr[0] == DATA:
+                times.append(time.time())
+                seq = fr[1] if seq is None else seq
+                self.assertEqual(fr[1], seq)
+        gaps = [b - a for a, b in zip(times, times[1:])]
+        for g in gaps[:3]:
+            self.assertTrue(0.06 < g < 0.3, gaps)
+        self.assertTrue(gaps[3] > 0.4, gaps)
+        p.send(ACK, seq)
+        self.assertIsNone(p.recv(0.7))
+
     def test_two_machines_are_two_links(self):
         p1 = self.make_peer(bytes.fromhex("525400000103"), 1)
         p2 = self.make_peer(bytes.fromhex("525400000104"), 2)

@@ -43,7 +43,9 @@ Unknown types are ignored.
 * With no ACK after 500 ms the sender sends the same frame again. After 6
   sends without an ACK (3 s) the TurboDOS driver gives up and reports the
   peer as crashed. tdfsd goes on, every 2 seconds from then on, until the
-  link starts over (see "Long pauses").
+  link starts over (see "Long pauses"). On Ethernet tdfsd sends the first
+  three copies 80 ms apart and only then every 500 ms: a driver has room for
+  one message, and a frame that finds it full is lost.
 * The receiver remembers the seq of the last DATA frame it accepted
   ("none" after start-up or a peer restart). A DATA frame with that same seq
   is a duplicate: it is acknowledged again and discarded.
@@ -280,7 +282,8 @@ dest (6) | source (6) | 88 B5 | length (2, little endian) | type | seq | payload
   never mistaken for payload.
 * There is no byte stuffing and no CRC-16: Ethernet has its own frame check.
 * Frame types, sequence numbers, ACK, HELLO, PING and their timers are
-  exactly as above. Each Ethernet frame holds one link frame.
+  as above, except that tdfsd resends sooner at first (see "DATA and ACK").
+  Each Ethernet frame holds one link frame.
 * The TurboDOS side sends HELLO to the broadcast address until a frame from
   tdfsd arrives, and from then on sends to that frame's source address.
   A controller only broadcasts startup probes; it answers each peer at the

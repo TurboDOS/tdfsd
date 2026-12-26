@@ -34,6 +34,8 @@
 #define LK_MAXMSG 184     /* largest TurboDOS message (MSGLEN 0xB8) */
 #define LK_RETRY_MS 500
 #define LK_MAXSENDS 6
+#define LK_QUICK 3        /* Ethernet: resends that come sooner, before the normal ones */
+#define LK_QUICK_MS 80    /* longer than a driver holds back an ACK (40 ms) */
 #define LK_HELLO_MS 1000
 #define LK_IDLE_MS 2000
 #define LK_MAXPINGS 3
