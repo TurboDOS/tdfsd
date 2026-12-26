@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""tdattach: use the console of a TurboDOS machine from Linux.
+
+The machine needs the module ATTACH (turbodos/ATTACH.A, or the one of 1985)
+and a link to tdfsd. tdattach joins tdfsd as one more machine and calls
+ATTACH with T-function 41. See docs/attach.md.
+"""
+import argparse
+import os
+import re
+import select
+import signal
+import socket
+import struct
+import sys
+import time
+
+FLAG, ESC = 0x7E, 0x7D
+DATA, ACK, HELLO, PING, PONG, UNREACH = 1, 2, 3, 4, 5, 6
+POLLED, ASSIGN = 1, 2
+RETRY, TRIES = 0.5, 6       # as the TurboDOS drivers: send again after 500 ms
+ANSWER = 10.0               # seconds to wait for a reply
+ATTACHED, BUSY, GONE = 0xFB, 0xFE, 0xFF
+NOCHAR = 0xFF
+
+stopped = []                # signals that ask us to end
+
+
+class Failure(Exception):
+    pass
+
+
+def crc16(data):
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = (crc << 1 ^ 0x1021 if crc & 0x8000 else crc << 1) & 0xFFFF
+    return crc
+
+
+def frame(ftype, seq, payload=b""):
+    raw = bytes([ftype, seq]) + payload
+    raw += struct.pack(">H", crc16(raw))
+    raw = raw.replace(b"\x7d", b"\x7d\x5d").replace(b"\x7e", b"\x7d\x5e")
+    return b"\x7e" + raw + b"\x7e"
+
+
+class Link:
+    """A machine on tdfsd's circuit (docs/link-protocol.md): a polled peer
+    that asks for a node and has one request at a time under way."""
+
+    def __init__(self, host, port):
+        try:
+            self.sock = socket.create_connection((host, port), timeout=5)
+        except OSError as e:
+            raise Failure("cannot reach tdfsd at %s:%d: %s" % (host, port, e.strerror or e))
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.buf = bytearray()
+        self.boot = os.urandom(4)
+        self.node = 0
+        self.txseq = 0
+        self.rxseq = None
+        self.acked = False
+        self.reply = None
+        self.lost = set()       # nodes tdfsd reported as gone
+        self.hello(0)
+        end = time.monotonic() + 5
+        while not self.node:
+            if not self.pump(end - time.monotonic()):
+                raise Failure("tdfsd gave this program no node (it needs link protocol version 3)")
+
+    def close(self):
+        self.sock.close()
+
+    def send(self, ftype, seq, payload=b""):
+        try:
+            self.sock.sendall(frame(ftype, seq, payload))
+        except OSError as e:
+            raise Failure("the connection to tdfsd is gone: %s" % (e.strerror or e))
+
+    def hello(self, seq):
+        self.send(HELLO, seq, struct.pack("<BBH", 3, POLLED | ASSIGN, 0x0100) + self.boot)
+
+    def pump(self, timeout):
+        """Handle what comes in within TIMEOUT. False: nothing came."""
+        if not select.select([self.sock], [], [], max(0, timeout))[0]:
+            return False
+        try:
+            d = self.sock.recv(4096)
+        except OSError as e:
+            raise Failure("the connection to tdfsd is gone: %s" % (e.strerror or e))
+        if not d:
+            raise Failure("tdfsd closed the connection")
+        self.buf += d
+        *whole, rest = self.buf.split(b"\x7e")
+        self.buf = rest
+        for f in whole:
+            f = re.sub(rb"\x7d(.)", lambda m: bytes([m[1][0] ^ 0x20]), bytes(f), flags=re.S)
+            if len(f) >= 4 and crc16(f[:-2]) == f[-2] << 8 | f[-1]:
+                self.take(f[0], f[1], f[2:-2])
+        return True
+
+    def take(self, ftype, seq, pl):
+        if ftype == PING:
+            self.send(PONG, 0)
+        elif ftype == HELLO:
+            if len(pl) >= 10:
+                self.node = struct.unpack("<H", pl[8:10])[0]
+            if seq == 0:
+                self.hello(1)
+        elif ftype == ACK:
+            self.acked |= seq == self.txseq
+        elif ftype == UNREACH and len(pl) >= 2:
+            self.lost.add(struct.unpack("<H", pl[:2])[0])
+        elif ftype == DATA:
+            if seq & 0x80:
+                self.acked |= (seq >> 6 & 1) == self.txseq
+            self.send(ACK, seq & 1)
+            if seq & 1 != self.rxseq:
+                self.rxseq = seq & 1
+                self.reply = pl
+
+    def tfunc(self, node, fn, bl=0, bh=0, record=None):
+        """T-function FN on machine NODE: (AL, record)."""
+        body = bytes([0, fn, 0, node & 0xFF, node >> 8, bl, bh, 0x20])
+        if record is not None:
+            body += record.ljust(128, b"\0")
+        # MSGLEN, DID, PID, SID, OID, OPR, LVL, FCD: one process, no FCB
+        msg = struct.pack("<BHBHHBBB", 11 + len(body), node, 1, self.node, self.node, 1, 0,
+                          0x10 | 0x40 if record is not None else 0x10) + body
+        self.reply, self.acked = None, False
+        self.lost.discard(node)
+        for _ in range(TRIES):
+            self.send(DATA, self.txseq, msg)
+            end = time.monotonic() + RETRY
+            while not self.acked and time.monotonic() < end:
+                self.pump(end - time.monotonic())
+            if self.acked:
+                break
+        else:
+            raise Failure("tdfsd does not answer")
+        self.txseq ^= 1
+        end = time.monotonic() + ANSWER
+        while self.reply is None:
+            if node in self.lost:
+                raise Failure("machine %04X has gone" % node)
+            if time.monotonic() >= end:
+                raise Failure("machine %04X does not answer" % node)
+            self.pump(end - time.monotonic())
+        r = self.reply
+        return (r[0x0B] if len(r) > 0x0B else GONE), r[0x13:0x13 + 128].ljust(128, b"\0")
+
+
+class Session:
+    """An attached console."""
+
+    def __init__(self, link, node, force=False):
+        self.link, self.node = link, node
+        self.on = False
+        al, _ = link.tfunc(node, 41, 0, 0, b"ATTACH\0\0")
+        if al == GONE:
+            raise Failure("no machine %04X, or it does not serve requests (NETSVC)" % node)
+        if al == 0:
+            raise Failure("machine %04X has no ATTACH module" % node)
+        self.base = al
+        al, r = self.attach()
+        if al == BUSY and force:
+            self.call(0, 0, b"")        # does not say who: ends any session
+            al, r = self.attach()
+        self.version, self.owner, self.tick_limit = 1, 0, 0
+        if r[:6] == b"ATTACH" and r[6] >= 2:
+            self.version = r[6]
+            self.owner, _, self.tick_limit = struct.unpack("<HHH", r[8:14])
+        self.busy = al == BUSY
+        if al not in (ATTACHED, BUSY):
+            raise Failure("ATTACH on machine %04X answered %02X" % (node, al))
+        self.on = not self.busy
+        self.last = time.monotonic()
+
+    def call(self, fn, bh=0, record=None):
+        if record is None:
+            record = b"FROM" + struct.pack("<H", self.link.node)    # who calls
+        return self.link.tfunc(self.node, 41, self.base + fn, bh, record)
+
+    def attach(self):
+        return self.call(0, 0xFF)
+
+    def io(self, ch=NOCHAR):
+        """Type CH (or nothing) and fetch output: (taken, output)."""
+        if stopped:
+            raise Failure("stopped by signal %d" % stopped[0])
+        al, r = self.call(1, ch)
+        if al == GONE and time.monotonic() - self.last > 2 and self.attach()[0] == ATTACHED:
+            # The machine gave up on us while we were stopped (^Z, a
+            # computer asleep), and nobody else came: go on.
+            al, r = self.call(1, ch)
+        if al == GONE:
+            self.on = False
+            raise Failure("the machine ended the session (it restarted, or somebody else took the console)")
+        self.last = time.monotonic()
+        return al == 0, r[1:1 + min(r[0], 127)]
+
+    def attention(self, fallback):
+        if self.version >= 2:
+            return self.call(4)[0] == 0
+        return self.io(fallback)[0]
+
+    def lock(self):
+        self.call(3, 0xFF)
+
+    def end(self):
+        """Detach, and let the machine forget us (T-function 0)."""
+        if self.on:
+            self.on = False
+            self.call(0)
+        self.link.tfunc(self.node, 0)
+
+
+def node_arg(s):
+    """0121 or 0x121 as in the .PAR file, or B33 as in ATTACH.PAS (circuit
+    letter and decimal node)."""
+    m = re.fullmatch(r"([A-Za-z])(\d{1,3})", s)
+    if m and int(m[2]) < 256:
+        return (ord(m[1].upper()) - 65) << 8 | int(m[2])
+    if re.fullmatch(r"(0[xX])?[0-9A-Fa-f]{3,4}", s):
+        return int(s, 16)
+    raise argparse.ArgumentTypeError("%r is not a node such as 0121 or B33" % s)
+
+
+def key_arg(s):
+    if re.fullmatch(r"\^[@-_a-z]", s):
+        return ord(s[1].upper()) & 0x1F
+    if len(s) == 1 and s.isascii():
+        return ord(s)
+    raise argparse.ArgumentTypeError("%r is not a key such as ^]" % s)
+
+
+def server_arg(s):
+    host, colon, port = s.rpartition(":")
+    if not colon:
+        host, port = s, "7010"
+    if not port.isdigit():
+        raise argparse.ArgumentTypeError("%r is not HOST:PORT" % s)
+    return host or "127.0.0.1", int(port)
+
+
+def key_name(k):
+    return "Ctrl-%c" % (k | 0x40) if k < 0x20 else chr(k)
+
+
+def show(data):
+    os.write(1, data)
+
+
+def pause(ses):
+    """How long to wait after an exchange that brought nothing: short while
+    the console is in use, longer when it is quiet."""
+    return 0.01 if time.monotonic() - ses.active < 1 else 0.1
+
+
+def interactive(ses, args):
+    import termios
+    import tty
+    esc = args.escape
+    help_text = ("\r\n%s then: a attention, l lock the local console, d detach, "
+                 "%s send %s\r\n" % ((key_name(esc),) * 3))
+    say = lambda s: os.write(2, s.encode())
+    say("Attached to %04X. %s ? for help, %s d to detach.\r\n" % (ses.node, key_name(esc), key_name(esc)))
+    old = termios.tcgetattr(0)
+    typed, command, ses.active = bytearray(), False, time.monotonic()
+    try:
+        tty.setraw(0)
+        while True:
+            taken, out = ses.io(typed[0] if typed else NOCHAR)
+            if typed and taken:
+                del typed[0]
+                ses.active = time.monotonic()
+            if out:
+                show(out)
+                ses.active = time.monotonic()
+            busy = out or (typed and taken)
+            if not select.select([0], [], [], 0 if busy else pause(ses))[0]:
+                continue
+            keys = os.read(0, 1024)
+            if not keys:
+                return
+            for k in keys:
+                if not command:
+                    if k == esc:
+                        command = True
+                    elif k != NOCHAR:
+                        typed.append(k)
+                    continue
+                command = False
+                c = chr(k).lower()
+                if k == esc:
+                    typed.append(k)
+                elif c == "a":
+                    typed.clear()
+                    if not ses.attention(args.attention):
+                        say("\r\n[attention not taken]\r\n")
+                elif c == "l":
+                    ses.lock()
+                    say("\r\n[local console locked until you detach]\r\n")
+                elif c in "dq":
+                    say("\r\n")
+                    return
+                else:
+                    say(help_text)
+    finally:
+        termios.tcsetattr(0, termios.TCSADRAIN, old)
+
+
+def run_commands(ses, args):
+    """Type each command and show the output up to the next prompt."""
+    prompt = re.compile(args.prompt.encode("latin-1") + rb"\Z")
+    for cmd in args.command:
+        end = time.monotonic() + args.timeout
+        ses.active = time.monotonic()
+        try:
+            typed = bytearray(cmd.encode("latin-1") + b"\r")
+        except UnicodeEncodeError:
+            raise Failure("only 8-bit characters can be typed: %r" % cmd)
+        got, quiet = bytearray(), None
+        while True:
+            sent = bool(typed)
+            taken, out = ses.io(typed[0] if typed else NOCHAR)
+            if sent and taken:
+                del typed[0]
+                if not typed:
+                    got.clear()         # a prompt from before does not count
+            now = time.monotonic()
+            if out:
+                show(out)
+                got += out
+                del got[:-256]
+                ses.active, quiet = now, None
+            elif not typed:
+                # The prompt has to stay the last thing on the screen
+                quiet = quiet or now
+                if now - quiet > 0.3 and prompt.search(got):
+                    break
+            if now > end:
+                raise Failure("no prompt within %g seconds after %r" % (args.timeout, cmd))
+            if not out and not (sent and taken):
+                time.sleep(pause(ses))
+    show(b"\r\n" if os.isatty(1) else b"\n")
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="tdattach", description="Use the console of a TurboDOS machine that runs ATTACH, through tdfsd.",
+        epilog="tdfsd logs the node of every machine: \"is node 0x0121 (assigned)\".")
+    ap.add_argument("node", type=node_arg, help="the machine: 0121 (hexadecimal, as in .PAR files) or B33 (circuit, decimal)")
+    ap.add_argument("-s", "--server", type=server_arg, default="127.0.0.1:7010", metavar="HOST:PORT",
+                    help="tdfsd (default 127.0.0.1:7010)")
+    ap.add_argument("-c", "--command", action="append", metavar="LINE",
+                    help="type LINE and Return, print what comes until the next prompt; may be repeated")
+    ap.add_argument("-p", "--prompt", default=r"[0-9]+[A-P]\}", metavar="REGEX",
+                    help="with -c: what the end of the output looks like when the command is done "
+                         "(default %(default)s, the TurboDOS prompt)")
+    ap.add_argument("-t", "--timeout", type=float, default=60, metavar="SEC",
+                    help="with -c: give up after SEC seconds per command (default %(default)g)")
+    ap.add_argument("--status", action="store_true", help="only say whether somebody is attached")
+    ap.add_argument("-f", "--force", action="store_true", help="end the session of whoever is attached first")
+    ap.add_argument("-e", "--escape", type=key_arg, default="^]", metavar="KEY",
+                    help="key that starts a tdattach command (default %(default)s)")
+    ap.add_argument("--attention", type=key_arg, default="^S", metavar="KEY",
+                    help="attention key of a machine with the ATTACH of 1985 (default %(default)s)")
+    args = ap.parse_args()
+    if args.status and (args.force or args.command):
+        ap.error("--status goes with neither --force nor -c")
+    if not args.status and not args.command and not os.isatty(0):
+        ap.error("standard input is not a terminal: use -c")
+    try:
+        re.compile(args.prompt)
+    except re.error as e:
+        ap.error("--prompt: %s" % e)
+
+    # Only noted here: an exchange with the machine is always completed
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda n, _: stopped.append(n))
+    link = ses = None
+    status = 0
+    try:
+        link = Link(*args.server)
+        ses = Session(link, args.node, args.force)
+        by = " by %04X" % ses.owner if ses.owner else ""
+        if args.status:
+            print("%04X: ATTACH version %d, %s" % (args.node, ses.version, "in use" + by if ses.busy else "free"))
+        elif ses.busy:
+            raise Failure("somebody is attached already%s (-f ends their session)" % by)
+        elif args.command:
+            run_commands(ses, args)
+        else:
+            interactive(ses, args)
+    except Failure as e:
+        print("tdattach: %s" % e, file=sys.stderr)
+        status = 1
+    finally:
+        if ses:
+            try:
+                ses.end()
+            except Failure as e:
+                print("tdattach: %s" % e, file=sys.stderr)
+                status = 1
+        if link:
+            link.close()
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

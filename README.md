@@ -205,6 +205,12 @@ details, and the `assign`, `peer`, `nodefile` and `route` settings, are in
 has two slaves call each other with it. Older drivers keep a private link,
 as before.
 
+### A machine's console on Linux
+
+`scripts/tdattach` uses the console of a TurboDOS machine from a Linux
+terminal or script, through tdfsd. The machine needs the module
+`turbodos/ATTACH.A` in its system. See [docs/attach.md](docs/attach.md).
+
 ### Known limits
 
 * DIR prints the year 2026 as `<6`: the 1986 DIR only expects 19xx dates.
@@ -222,10 +228,11 @@ as before.
 | --- | --- |
 | `src/` | tdfsd (C) |
 | `boot/bootser.asm` | boot loader (NASM) |
-| `turbodos/` | TASM sources of the PC modules (`CKTSER` serial, `CKTNE2` NE2000, `CKTVIO` virtio-net), `OSSLAVEQ` / `N` / `V` `.GEN` / `.PAR` |
-| `scripts/` | `build-boot.sh`, `sysgen.sh`, `run-qemu.sh` |
-| `tests/` | `test_link.py` (protocol), `test_fs.py` (file functions), `test_ether.py` (Ethernet transport, UDP and raw on `lo`), `peer.py` (Python requester), `qemu_smoke.py` (boot and restart), `qemu_gate.py` (phase 2 commands in QEMU), `qemu_gate3.py` (build in the slave, two slaves and a lock), `qemu_gate4.py` (printing, serial line), `qemu_gate5.py` (two slaves call each other with T-function 41), `test_route.py` (nodes and routing), `randtest.asm` / `locktest.asm` / `lsttest.asm` / `t41call.asm` (test programs, built with `build-cmd.sh`) |
+| `turbodos/` | TASM sources of the PC modules (`CKTSER` serial, `CKTNE2` NE2000, `CKTVIO` virtio-net, `ATTACH` remote console), `OSSLAVEQ` / `N` / `V` `.GEN` / `.PAR` |
+| `scripts/` | `build-boot.sh`, `sysgen.sh`, `run-qemu.sh`, `tdattach` (a machine's console on Linux) |
+| `tests/` | `test_link.py` (protocol), `test_fs.py` (file functions), `test_ether.py` (Ethernet transport, UDP and raw on `lo`), `peer.py` (Python requester), `qemu_smoke.py` (boot and restart), `qemu_gate.py` (phase 2 commands in QEMU), `qemu_gate3.py` (build in the slave, two slaves and a lock), `qemu_gate4.py` (printing, serial line), `qemu_gate5.py` (two slaves call each other with T-function 41), `qemu_gate6.py` (ATTACH and tdattach), `test_route.py` (nodes and routing), `test_attach.py` (tdattach), `randtest.asm` / `locktest.asm` / `lsttest.asm` / `t41call.asm` / `delay.asm` (test programs, built with `build-cmd.sh`) |
 | `docs/link-protocol.md` | link protocol |
+| `docs/attach.md` | ATTACH and tdattach: a machine's console on Linux |
 | `AGENTS.md` | notes for coding agents (CLAUDE.md imports it) |
 | `docs/connecting.md` | how to connect a slave: serial, NE2000, virtio-net (configs and QEMU commands) |
 
@@ -279,6 +286,7 @@ python3 tests/qemu_smoke.py build/tdosboot.img /srv/tdos/sys --restart
 python3 tests/qemu_gate.py /path/to/turbodos/cmds      # DIR, COPY ... in QEMU
 python3 tests/qemu_gate3.py /path/to/sysgen/tools      # TASM/TLINK in QEMU, two-slave locks
 python3 tests/qemu_gate4.py /path/to/turbodos/cmds     # printing, serial line (pty)
+python3 tests/qemu_gate6.py /path/to/sysgen/tools /path/to/turbodos/cmds   # ATTACH and tdattach
 python3 tests/qemu_gate.py /path/to/turbodos/cmds --ne2k     # phase 2 gate over NE2000
 python3 tests/qemu_gate3.py /path/to/sysgen/tools --ne2k     # phase 3 gate over NE2000
 # --eboot: NE2000 with Ethernet boot (no serial link); --virtio: virtio-net; --vboot: virtio-net with virtio boot

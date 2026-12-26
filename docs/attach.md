@@ -1,0 +1,98 @@
+# Using a machine's console from Linux: ATTACH and tdattach
+
+`tdattach` shows the console of a TurboDOS machine in a Linux terminal and
+types on it. It needs no telnet port, serial cable or screen: it joins tdfsd
+as one more machine and calls the module ATTACH in the other machine with
+T-function 41. The machine's own console keeps working meanwhile, and both
+see everything.
+
+ATTACH was written in 1985 by Lodden Technology, Ltd., for System Manager.
+`turbodos/ATTACH.A` is version 2 of its 8086 module. `tdattach` also works
+with the old module (V1.2), without what is new in version 2.
+
+## Putting ATTACH into a system
+
+It is not in the systems this repository builds, because it lets every
+machine on the network use the console. Two lines add it:
+
+| File | Line |
+| --- | --- |
+| `OSSLAVEx.GEN`, after `USRSUP` | `ATTACH` |
+| `OSSLAVEx.PAR` | `CONAST = 0,(ATTACH)` |
+
+Then run `scripts/sysgen.sh` as usual. The system grows by about 1 KB. The
+system also needs USRSUP and NETSVC, which the slaves here have.
+
+ATTACH stands in for the console driver in CONAST and passes everything on
+to the real one, `CONDRA`. The first byte of CONAST is still the channel for
+that driver. ATTACH serves one console.
+
+`ATTTMO` is a patch point: a client that has not called for that many clock
+ticks is detached (default 500, 10 seconds at 50 Hz; 0 means never).
+
+## tdattach
+
+It is a Python 3 script without other requirements.
+
+```sh
+scripts/tdattach 0121                     # use the console of node 0121
+scripts/tdattach -c 'DIR A:' 0121         # type a line, print the answer, end
+scripts/tdattach --status 0121            # is somebody attached?
+```
+
+The node is hexadecimal, as in `.PAR` files, or a circuit letter and a decimal
+number, as with ATTACH.COM: `B33` is `0121`. tdfsd logs the node of every
+machine that connects (`is node 0x0121 (assigned)`); a `peer` line or
+`nodefile` in tdfsd.conf keeps it the same.
+
+| Option | Meaning |
+| --- | --- |
+| `-s HOST:PORT` | tdfsd's TCP address (its `listen`), default `127.0.0.1:7010` |
+| `-c LINE` | type LINE and Return, print what comes until the next prompt. May be repeated |
+| `-p REGEX`, `-t SEC` | with `-c`: what a prompt looks like at the end of the output (default the TurboDOS prompt, such as `0A}`), and how long to wait for it (60 s) |
+| `--status` | only say whether somebody is attached, and which node |
+| `-f` | end the session of whoever is attached, then attach |
+| `-e KEY` | the escape key, default `^]` |
+| `--attention KEY` | the attention key of a machine with the old module, default `^S` |
+
+On a terminal every key goes to the machine except the escape key, Ctrl-]:
+
+| Keys | Meaning |
+| --- | --- |
+| Ctrl-] `a` | attention: drops what was typed ahead and stops the program at the machine's own attention character. Then Ctrl-C aborts and Ctrl-Q goes on, as on any TurboDOS console |
+| Ctrl-] `l` | lock the machine's own console until you detach: it shows nothing and takes no input |
+| Ctrl-] `d` | detach |
+| Ctrl-] Ctrl-] | send Ctrl-] itself |
+
+The exit status is 0, or 1 when something went wrong, for example when there
+was no prompt in time.
+
+## Who may attach
+
+Nobody is asked for a password. Whoever can open tdfsd's TCP port or runs a
+program on a machine of the network can attach to every machine that has
+ATTACH, and is then logged on as whoever is logged on there. Keep `listen` on
+`127.0.0.1` (the default) or behind a firewall. The local console does not
+show that somebody is attached, but everything they do appears on it unless
+they lock it.
+
+## Behaviour to know about
+
+* The machine keeps up to 127 characters of output for the client. When they
+  are not fetched, the program waits. A client that dies stops it for at most
+  `ATTTMO` ticks.
+* Up to 127 characters can be typed ahead. More are refused, and tdattach
+  sends them again.
+* The screen from before the attach is not shown. Press Return for a prompt.
+* `-c` types into whatever is running. It is meant for a machine that is at
+  the prompt.
+* ATTACH is for 1.43 and later (8086).
+* ATTACH.COM of System Manager calls the module only while its menu is closed.
+  With this module, 10 seconds in its menu end the session; a larger `ATTTMO`
+  gives more time.
+
+## The calls
+
+The header of `turbodos/ATTACH.A` describes the T-functions.
+`tests/test_attach.py` tests tdattach against a simulated machine, and
+`tests/qemu_gate6.py` tests both in QEMU.
