@@ -1,6 +1,6 @@
 """scripts/tdattach through a real tdfsd, against a simulated machine with
 the ATTACH module (turbodos/ATTACH.A). No TurboDOS needed; the module itself
-is tested by qemu_gate6.py.
+is tested by qemu_gate7.py.
 
     python3 tests/test_attach.py       (from the repository root, after make)
 """

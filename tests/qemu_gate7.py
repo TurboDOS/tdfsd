@@ -1,6 +1,6 @@
-"""Gate 6: the console of a slave used from Linux with ATTACH and tdattach.
+"""Gate 7: the console of a slave used from Linux with ATTACH and tdattach.
 
-    python3 tests/qemu_gate6.py TOOLDIR CMDDIR [--ne2k | --virtio]
+    python3 tests/qemu_gate7.py TOOLDIR CMDDIR [--ne2k | --virtio]
 
 TOOLDIR is as for scripts/sysgen.sh, CMDDIR holds DIR.CMD and TYPE.CMD. The
 script builds the slave system with turbodos/ATTACH.A after USRSUP and
@@ -52,7 +52,7 @@ def build_system(tools, tmp, sysdir):
 
 def main():
     tools, cmds = (os.path.abspath(a) for a in sys.argv[1:3])
-    tmp = tempfile.mkdtemp(prefix="tdfsd-gate6-")
+    tmp = tempfile.mkdtemp(prefix="tdfsd-gate7-")
     a, sysdir = os.path.join(tmp, "A"), os.path.join(tmp, "sys")
     for d in (a, sysdir):
         os.makedirs(d)
@@ -327,7 +327,7 @@ def main():
             print("-", f if len(f) < 2000 else f[:1000] + "\n  ...\n" + f[-1000:])
         sys.exit(1)
     shutil.rmtree(tmp)
-    print("\ngate 6 passed")
+    print("\ngate 7 passed")
 
 
 if __name__ == "__main__":

@@ -95,4 +95,4 @@ they lock it.
 
 The header of `turbodos/ATTACH.A` describes the T-functions.
 `tests/test_attach.py` tests tdattach against a simulated machine, and
-`tests/qemu_gate6.py` tests both in QEMU.
+`tests/qemu_gate7.py` tests both in QEMU.
