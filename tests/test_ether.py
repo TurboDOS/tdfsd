@@ -114,7 +114,9 @@ class EtherTest(unittest.TestCase):
         ether = "lo" if cls.raw else "udp:127.0.0.1:%d" % cls.eport
         conf = os.path.join(cls.tmp, "tdfsd.conf")
         with open(conf, "w") as f:
-            f.write("listen = none\nsysdir = %s\ndrive A = %s\nether = %s\n" % (cls.tmp, cls.a, ether))
+            # probe = 0: on a raw interface a controller looks for another one
+            # for 1.5 s first, and answers no machine until then
+            f.write("listen = none\nprobe = 0\nsysdir = %s\ndrive A = %s\nether = %s\n" % (cls.tmp, cls.a, ether))
         cls.log = open(os.path.join(cls.tmp, "tdfsd.log"), "w")
         cls.proc = subprocess.Popen([os.path.join(ROOT, "tdfsd"), "-c", conf, "-vv"], stderr=cls.log)
         time.sleep(0.3)
