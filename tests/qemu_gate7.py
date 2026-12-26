@@ -156,7 +156,7 @@ def main():
         out = gather(s1, 5, b"X")
         out += local(con, "\x08DIR A:\r", "}").encode()
         check("local typing works while attached, both are heard", b"X" in out and b"LONG" in out, out)
-        seen = gather(s1, 5, b"}")
+        seen = gather(s1, 15, b"}")     # a frame resent by tdfsd costs 0.5 s
         check("the client sees what is typed locally", b"LONG" in seen, seen)
         p = subprocess.Popen([TDATTACH, "-s", server, node, "-f", "-c", "DIR A:"], stdout=subprocess.PIPE)
         told = ""

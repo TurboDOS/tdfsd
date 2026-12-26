@@ -266,11 +266,11 @@ def interactive(ses, args):
     help_text = ("\r\n%s then: a attention, l lock the local console, d detach, "
                  "%s send %s\r\n" % ((key_name(esc),) * 3))
     say = lambda s: os.write(2, s.encode())
-    say("Attached to %04X. %s ? for help, %s d to detach.\r\n" % (ses.node, key_name(esc), key_name(esc)))
     old = termios.tcgetattr(0)
     typed, command, ses.active = bytearray(), False, time.monotonic()
     try:
-        tty.setraw(0)
+        tty.setraw(0, termios.TCSADRAIN)    # keep what was typed already
+        say("Attached to %04X. %s ? for help, %s d to detach.\r\n" % (ses.node, key_name(esc), key_name(esc)))
         while True:
             taken, out = ses.io(typed[0] if typed else NOCHAR)
             if typed and taken:
