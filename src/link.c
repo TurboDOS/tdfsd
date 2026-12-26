@@ -223,6 +223,22 @@ void link_start(struct link *lk, uint64_t now)
     lk->hello_at = now + LK_HELLO_MS;
 }
 
+/* Time to wait for an ACK after the last send.  The Ethernet drivers have room
+   for one message, so a frame that finds it full is lost and must come again
+   soon: a DIR on an attached console loses many.  On a serial line a frame
+   takes 16 ms, and an early copy would only be in the way. */
+static uint64_t retry_ms(const struct link *lk)
+{
+    int sends = lk->sends;
+
+    if (lk->fd < 0) {
+        if (sends <= LK_QUICK)
+            return LK_QUICK_MS;
+        sends -= LK_QUICK;
+    }
+    return sends < LK_MAXSENDS ? LK_RETRY_MS : LK_SLOW_MS;
+}
+
 static void tx_kick(struct link *lk, uint64_t now)
 {
     if (lk->awaiting_ack || lk->txq_count == 0 || lk->tx_hold || lk->restart)
@@ -231,7 +247,7 @@ static void tx_kick(struct link *lk, uint64_t now)
     send_data(lk, &lk->txq[lk->txq_head]);
     lk->awaiting_ack = 1;
     lk->sends = 1;
-    lk->retry_at = now + LK_RETRY_MS;
+    lk->retry_at = now + retry_ms(lk);
 }
 
 /* Make room in the transmit queue.  A load file streams the whole file at
@@ -600,7 +616,7 @@ void link_timer(struct link *lk, uint64_t now)
         }
         send_data(lk, &lk->txq[lk->txq_head]);
         lk->sends++;
-        lk->retry_at = now + (lk->sends < LK_MAXSENDS ? LK_RETRY_MS : LK_SLOW_MS);
+        lk->retry_at = now + retry_ms(lk);
         logmsg(lk->sends == LK_MAXSENDS ? 1 : 2, "link %d: resend %d", lk->id, lk->sends);
     }
     if (lk->peer_known && !(lk->peer_flags & LK_HF_POLLED) && now >= lk->ping_at) {
