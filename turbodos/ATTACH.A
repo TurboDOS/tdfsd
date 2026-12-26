@@ -1,0 +1,453 @@
+;
+;	ATTACH.A - remote console for TurboDOS 1.43 and later.
+;	(C) 1985 by Lodden Technology, Ltd. (V1.2)
+;
+;	Lets another machine see and type on this machine's console with
+;	T-function 41. ATTACH sits between the console manager and the real
+;	console driver CONDRA: the local console keeps working, and while
+;	someone is attached its output is also kept for them and their
+;	input is mixed with the local input.
+;
+;	Install:  .GEN  add ATTACH after USRSUP (NETSVC is needed too, to
+;			serve calls from other machines)
+;		  .PAR  CONAST = 0,(ATTACH)
+;	The first byte of CONAST (the channel) is passed on to CONDRA.
+;	ATTACH serves one console. There is no access check: any machine
+;	on the network may attach.
+;
+;	T-function 41 (CH = -2, DX = node). BL = 0 with "ATTACH",0,0 in
+;	the record returns the base number in AL (0: not here).
+;
+;	base+0	BH = FF: attach. AL = FB done, FE somebody else is attached.
+;		If the record starts with "FROM" and a word (the node of
+;		the caller), it comes back with, at offset
+;		  0  "ATTACH"	  6 version (2)	  7 number of functions
+;		  8  word: node that is attached (0: did not say)
+;		  10 word: node of this machine
+;		  12 word: timeout in ticks
+;		Any other BH: detach. AL = FF done, FE: the record starts
+;		with "FROM" and names a node that is not the one attached.
+;	base+1	BH = character to type, FF = none. AL = 0: done, 1: the
+;		input buffer is full, send the character again. The record
+;		returns a count byte and that many characters of output.
+;		AL = FF: nobody is attached (any more).
+;	base+2	display the character in BH on the local console only
+;	base+3	lock the local console until the detach. AL = FF done,
+;		0: nobody is attached
+;	base+4	attention: drops what was typed ahead and types this
+;		machine's own attention character (ATNCHR). AL as base+1,
+;		1 when the machine has none. No output is returned.
+;	Functions 0-3 are those of V1.2, so ATTACH.PAS still works.
+;	The record of functions 1-4 may also start with "FROM" and the
+;	node of the caller. If that is not the one that is attached, the
+;	answer is that of "nobody is attached": it lost the console.
+;
+;	A client must call base+1 all the time. When it has not called for
+;	ATTTMO ticks it is detached, so that a dead client cannot stop the
+;	machine: a program waits when the output buffer is full.
+;
+; 03 APR 85 JRL	CREATED
+; 24 APR 85 JRL	CLEANED UP!
+; 29 APR 85 JRL	MADE TO WORK!
+; 27 MAY 85 JRL	USRSUP COMPAT
+; 12/26/26 jrl	V2: limit on the input buffer, timeout, detach frees a
+;		waiting program, attention function, caller and version in
+;		the attach reply (ideas from CONRMU by J. E. Lauber and
+;		M. J. Winter), error-message mode sent to the remote, input
+;		waits in a poll routine, local output through CONDRA, no
+;		question while assembling (1.43 or later only).
+;
+	MODULE	"ATTACH"
+;
+BUFLEN	==	127			; buffers: with the count, one record
+VERSN	==	2
+NFUNC	==	5			; number of T41 functions
+;
+	LOC	Data#
+;
+ATTTMO::WORD	500			; patch point: detach after this many
+					; ticks without a call (0 = never)
+MODID:	BYTE	"ATTACH",0,0		; module name for USRSUP
+FROMID:	BYTE	"FROM"
+ATCHFLG:BYTE	0			; 1 = somebody is attached
+ALWINP:	BYTE	0			; FF = local console locked
+OWAIT:	BYTE	0			; FF = a program waits on OUTSPH
+INPCHN:	BYTE	0			; console channel for INPLR
+LASTTK:	WORD	0			; TICCNT at the last call
+ATINFO:	BYTE	"ATTACH",VERSN,NFUNC	; attach reply: keep these together
+ATNODE:	WORD	0			; node of the caller
+MYNODE:	WORD	0
+INFTMO:	WORD	0
+INFLEN	==	14
+OPTR:	BYTE	0			; number of characters in OBUFFER;
+OBUFFER:RES BYTE BUFLEN			; must follow OPTR (the I/O record)
+IPTR:	BYTE	0			; number of characters in IBUFFER
+IBUFFER:RES BYTE BUFLEN
+;
+MXWAIT:	WORD	1			; one writer at a time
+	WORD	MXWAIT+2
+	WORD	MXWAIT+2
+OUTSPH:	WORD	0			; output buffer emptied
+	WORD	OUTSPH+2
+	WORD	OUTSPH+2
+INPSPH:	WORD	0			; input available
+	WORD	INPSPH+2
+	WORD	INPSPH+2
+INPPOL:	WORD	0,0,&INPLR		; poll nodes (1.43 format)
+TMOPOL:	WORD	0,0,&TMOPLR		; linked while ATCHFLG is set
+;
+	LOC	Code#
+;
+;	The console driver: CH = channel, DL = operation, CL = character
+;
+ATTACH::
+	TEST	DL,DL
+	JZ	CONSTAT
+	CMP	DL,=1
+	JZ	CONIN
+	CMP	DL,=10
+	JNZ	__1
+	JMP	OPT
+__1:	CMP	DL,=2
+	JNZ	__2
+	JMP	CONOUT
+__2:	CMP	DL,=8
+	JZ	__3
+	CMP	DL,=9
+	JNZ	GOCON
+__3:	JMP	CONERR
+;
+;	GOCON: call the real driver, or act for it when it is locked
+;
+GOCON:	CMP	BYTE ALWINP,=0
+	JNZ	__N
+	JMP	CONDRA#
+__N:	XOR	AL,AL			; status: no input
+	CMP	DL,=10
+	JNZ	__X
+	DEC	AL			; conditional output: accepted
+__X:	RET
+;
+CONSTAT:CMP	BYTE IPTR,=0
+	JZ	GOCON			; none from the remote: ask the console
+	MOV	CL,IBUFFER
+	MOV	AL,=0xFF
+	RET
+;
+;	Input: from the remote or from the local console
+;
+CONIN:	CMP	BYTE IPTR,=0
+	JNZ	CONREM
+	PUSH	CX
+	MOV	DL,=0
+	CALL	GOCON
+	POP	CX
+	MOV	DL,=1
+	TEST	AL,AL
+	JNZ	GOCON
+	MOV	INPCHN,CH		; nothing yet: wait for either
+	PUSH	CX
+	MOV	DX,&INPPOL
+	CALL	LNKPOL#
+	MOV	BX,&INPSPH
+	CALL	WAIT#
+	POP	CX
+	JMPS	CONIN
+;
+CONREM:	MOV	AL,IBUFFER
+	PUSH	AX
+	DEC	BYTE IPTR
+	MOV	CL,IPTR
+	XOR	CH,CH
+	JCXZ	__X
+	MOV	BX,&IBUFFER+1		; move the rest down
+	MOV	DX,&IBUFFER
+	MOV	AX,DS
+	MOV	BP,AX
+	CALL	LDIR#
+__X:	POP	AX
+	RET
+;
+INPLR:	CMP	BYTE IPTR,=0
+	JNZ	__S
+	MOV	CH,INPCHN
+	MOV	DL,=0			; status never dispatches
+	CALL	GOCON
+	TEST	AL,AL
+	JZ	__X
+__S:	MOV	BX,&INPPOL
+	CALL	UNLINK#
+	MOV	BX,&INPSPH
+	CALL	SIGNAL#
+__X:	RET
+;
+;	Conditional output: only if neither side has to wait
+;
+OPT:	CMP	BYTE ATCHFLG,=0
+	JNZ	__1
+	JMP	GOCON
+__1:	CMP	BYTE MXWAIT,=1		; another program is writing?
+	JNZ	__NO
+	CMP	BYTE OPTR,=BUFLEN
+	JAE	__NO
+	PUSH	CX
+	CALL	GOCON
+	POP	CX
+	TEST	AL,AL
+	JZ	__X			; the console was not ready
+	CALL	PUTREM
+	MOV	AL,=0xFF
+__X:	RET
+__NO:	XOR	AL,AL
+	RET
+;
+;	Output and error-message mode (8 and 9 are CR LF to the remote)
+;
+CONOUT:	CALL	LOCKMX
+	PUSH	CX
+	PUSH	DX
+	CALL	PUTREM
+	JMPS	CONLOC
+CONERR:	CALL	LOCKMX
+	PUSH	CX
+	PUSH	DX
+	MOV	CL,=0x0D
+	CALL	PUTREM
+	MOV	CL,=0x0A
+	CALL	PUTREM
+CONLOC:	POP	DX
+	POP	CX
+	CALL	GOCON
+	MOV	BX,&MXWAIT
+	JMP	SIGNAL#
+;
+LOCKMX:	PUSH	CX
+	PUSH	DX
+	MOV	BX,&MXWAIT
+	CALL	WAIT#
+	POP	DX
+	POP	CX
+	RET
+;
+;	PUTREM: keep CL for the remote, waiting while the buffer is full.
+;	Does nothing when nobody is attached (or not any longer).
+;
+PUTREM:	CMP	BYTE ATCHFLG,=0
+	JZ	__X
+	MOV	BL,OPTR
+	CMP	BL,=BUFLEN
+	JAE	__W
+	XOR	BH,BH
+	MOV	OBUFFER[BX],CL
+	INC	BYTE OPTR
+__X:	RET
+__W:	PUSH	CX
+	MOV	BYTE OWAIT,=0xFF
+	MOV	BX,&OUTSPH
+	CALL	WAIT#
+	POP	CX
+	JMPS	PUTREM
+;
+;	EMPTY: the output was taken or dropped, let the writer go on
+;
+EMPTY:	MOV	BYTE OPTR,=0
+	CMP	BYTE OWAIT,=0
+	JZ	__X
+	MOV	BYTE OWAIT,=0
+	MOV	BX,&OUTSPH
+	CALL	SIGNAL#
+__X:	RET
+;
+;	DETACH: end the session, if there is one
+;
+DETACH:	CMP	BYTE ATCHFLG,=0
+	JZ	__X
+	MOV	BYTE ATCHFLG,=0
+	MOV	BYTE ALWINP,=0
+	MOV	ATNODE,=0
+	MOV	BX,&TMOPOL
+	CALL	UNLINK#
+	JMPS	EMPTY
+__X:	RET
+;
+;	TMOPLR: poll routine, linked while someone is attached
+;
+TMOPLR:	MOV	AX,ATTTMO
+	TEST	AX,AX
+	JZ	__X
+	MOV	BX,TICCNT#
+	SUB	BX,LASTTK
+	CMP	BX,AX
+	JAE	DETACH
+__X:	RET
+;
+;	T-function 41 through USRSUP: BL = function, BH = argument,
+;	ES:CX = record
+;
+USRFC_::
+	TEST	BL,BL
+	JNZ	__0
+	JMP	REQUEST
+__0:	CALL	OWNER
+	JZ	__1
+	CMP	BL,=1			; somebody else has the console now
+	JNZ	__N
+	JMP	NOTYOU
+__1:	CALL	ALIVE
+	CMP	BL,=2
+	JZ	OUTLOC
+	JA	__2
+	JMP	RIO
+__2:	CMP	BYTE ATCHFLG,=0
+	JNZ	__A
+__N:	MOV	AL,=0			; nobody attached: lock 0,
+	CMP	BL,=3
+	JZ	__X
+	DEC	AL			; attention FF
+	RET
+__A:	CMP	BL,=3
+	JZ	SETINP
+;
+;	Attention: the console manager only looks at the next character
+;
+	MOV	AL,=1
+	MOV	CL,ATNCHR#
+	TEST	CL,CL
+	JZ	__X
+	MOV	IBUFFER,CL
+	MOV	IPTR,AL
+	XOR	AL,AL
+__X:	RET
+;
+SETINP:	MOV	AL,=0xFF
+	MOV	ALWINP,AL
+	RET
+;
+OUTLOC:	MOV	CL,BH
+	MOV	CH,CONAST#		; our channel
+	MOV	DL,=2
+	JMP	CONDRA#
+;
+;	ALIVE: the client is there, start the timeout again
+;
+ALIVE:	MOV	AX,TICCNT#
+	MOV	LASTTK,AX
+	RET
+;
+;	Attach and detach
+;
+REQUEST:CMP	BH,=0xFF
+	JZ	ATTREQ
+	CALL	OWNER
+	MOV	AL,=0xFE
+	JNZ	__X			; not yours to end
+	CALL	DETACH
+	MOV	AL,=0xFF
+__X:	RET
+;
+ATTREQ:	CALL	CALLER
+	MOV	AH,=0
+	JNZ	__1
+	DEC	AH			; it said so: gets the reply record
+__1:	PUSH	SI
+	PUSH	DI
+	MOV	DI,CX
+	MOV	AL,=0xFE
+	CMP	BYTE ATCHFLG,=0
+	JNZ	__2
+	MOV	ATNODE,DX
+	PUSH	AX
+	INC	BYTE ATCHFLG
+	CALL	ALIVE
+	CALL	EMPTY
+	MOV	DX,&TMOPOL
+	CALL	LNKPOL#
+	POP	AX
+	MOV	AL,=0xFB
+__2:	TEST	AH,AH
+	JZ	__X
+	PUSH	AX
+	MOV	AX,CKTAST#		; our node: circuit 1
+	MOV	MYNODE,AX
+	MOV	AX,ATTTMO
+	MOV	INFTMO,AX
+	MOV	SI,&ATINFO
+	MOV	CX,=INFLEN
+	CLD
+	REP MOVS BYTE
+	POP	AX
+__X:	POP	DI
+	POP	SI
+	RET
+;
+;	OWNER: NZ = the record names a node, and another one is attached
+;
+OWNER:	CALL	CALLER
+	JNZ	__O			; does not say who calls
+	CMP	ATNODE,=0
+	JZ	__X			; or who attached
+	CMP	DX,ATNODE
+	RET
+__O:	CMP	AL,AL
+__X:	RET
+;
+;	CALLER: Z = the record says who calls, DX = its node; else NZ and
+;	DX = 0. Keeps BX, CX and ES.
+;
+CALLER:	PUSH	CX
+	PUSH	SI
+	PUSH	DI
+	MOV	DI,CX
+	MOV	SI,&FROMID
+	MOV	CX,=4
+	MOV	DX,=0
+	CLD
+	REPE CMPS BYTE
+	JNZ	__X
+	ES MOV	DX,[DI]
+__X:	POP	DI
+	POP	SI
+	POP	CX
+	RET
+;
+;	Remote I/O: take the character in BH, return the output
+;
+RIO:	CMP	BYTE ATCHFLG,=0
+	JNZ	RIOCHR
+NOTYOU:	PUSH	DI
+	MOV	DI,CX
+	ES MOV	BYTE [DI],=0		; no output
+	POP	DI
+	MOV	AL,=0xFF
+	RET
+RIOCHR:	XOR	AL,AL
+	CMP	BH,=0xFF
+	JZ	__O
+	INC	AX			; 1: no room
+	MOV	DL,BH
+	MOV	BL,IPTR
+	CMP	BL,=BUFLEN
+	JAE	__O
+	XOR	BH,BH
+	MOV	IBUFFER[BX],DL
+	INC	BYTE IPTR
+	DEC	AX
+__O:	PUSH	AX
+	MOV	DX,CX			; whole record: count and text
+	MOV	BP,ES
+	MOV	AX,DS
+	MOV	BX,&OPTR
+	MOV	CX,=BUFLEN+1
+	CALL	LDIR#
+	CALL	EMPTY
+	POP	AX
+	RET
+;
+;	Called by USRNIT at start-up
+;
+USRIN_::
+	MOV	AL,=NFUNC
+	MOV	BX,&MODID
+	RET
+;
+	END

@@ -15,6 +15,7 @@ test: tdfsd
 	python3 tests/test_ether.py
 	python3 tests/test_route.py
 	python3 tests/test_multi.py
+	python3 tests/test_attach.py
 
 clean:
 	rm -f tdfsd src/*.o

@@ -176,10 +176,10 @@ disagree, tell John before you pick one.
 | `src/fs.c` | file functions (C-functions and T-functions), sharing, locks |
 | `src/prt.c` | printing and the spool directory |
 | `src/tdfsd.h` | shared definitions, message offsets |
-| `turbodos/*.A` | TurboDOS driver modules in TASM syntax: `CKTSER` (serial), `CKTNE2` (NE2000), `CKTVIO` (virtio-net), `CONPC`, `NITPC`, `MSTPC` |
+| `turbodos/*.A` | TurboDOS driver modules in TASM syntax: `CKTSER` (serial), `CKTNE2` (NE2000), `CKTVIO` (virtio-net), `CONPC`, `NITPC`, `MSTPC`, `ATTACH` (remote console, optional: docs/attach.md) |
 | `turbodos/OSSLAVEx.GEN/.PAR` | TLINK inputs for each system: Q serial, N NE2000, V virtio-net |
 | `boot/bootser.asm` | NASM boot loader: serial, `-DNE2K` (BOOTNE), `-DVIRTIO` (BOOTVE) |
-| `scripts/` | `sysgen.sh` (build OSSLAVEx.SYS), `build-boot.sh` (boot images), `run-qemu.sh` |
+| `scripts/` | `sysgen.sh` (build OSSLAVEx.SYS), `build-boot.sh` (boot images), `run-qemu.sh`, `tdattach` (use a machine's console from Linux) |
 | `tests/` | unit tests (`make test`) and QEMU gates |
 | `build/` | generated systems and images, not in git |
 
@@ -187,10 +187,10 @@ disagree, tell John before you pick one.
 
 ```sh
 make                 # tdfsd (C, gnu11, no dependencies beyond libc)
-make test            # link, fs, ether, route and multi suites: no QEMU needed
+make test            # link, fs, ether, route, multi and attach suites: no QEMU needed
 ```
 
-Run `make test` after any change to `src/`. All five suites must pass.
+Run `make test` after any change to `src/`. All six suites must pass.
 
 Building the TurboDOS side needs tools that are not in this repository:
 
@@ -210,6 +210,7 @@ python3 tests/qemu_gate3.py TOOLDIR [--ne2k|--eboot|--virtio|--vboot]
 python3 tests/qemu_gate4.py CMDDIR
 python3 tests/qemu_gate5.py TOOLDIR [--ne2k|--virtio]
 python3 tests/qemu_gate6.py CMDDIR [--ne2k|--eboot|--virtio|--vboot]
+python3 tests/qemu_gate7.py TOOLDIR CMDDIR [--ne2k|--virtio]   # after a change to ATTACH or tdattach
 python3 tests/qemu_smoke.py build/tdosboot.img SYSDIR --restart
 ```
 
