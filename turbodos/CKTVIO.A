@@ -64,9 +64,10 @@ PEERAD::WORD	0x0101			; patch point: address of tdfsd
 HELPL:	BYTE	3,0			; HELLO payload: version 3, flags
 HELNOD::WORD	0x0100			; patch point: our address in HELLO;
 					; 0x0100 = ask tdfsd for a node
+MYBOOT:	WORD	0,0			; our boot id; HELLO sends the 8 bytes
+					; from HELPL: keep them together
 NODEOK:	BYTE	0			; 0xFF = our node is settled
 CRASHN:	WORD	0			; node to report crashed, 0 = tdfsd
-MYBOOT:	WORD	0,0			; our boot id
 ;
 RXSPH:	WORD	0			; message-received semaphore
 	WORD	RXSPH+2

@@ -209,6 +209,7 @@ python3 tests/qemu_gate.py CMDDIR [--ne2k|--eboot|--virtio|--vboot]
 python3 tests/qemu_gate3.py TOOLDIR [--ne2k|--eboot|--virtio|--vboot]
 python3 tests/qemu_gate4.py CMDDIR
 python3 tests/qemu_gate5.py TOOLDIR [--ne2k|--virtio]
+python3 tests/qemu_gate6.py CMDDIR [--ne2k|--eboot|--virtio|--vboot]
 python3 tests/qemu_smoke.py build/tdosboot.img SYSDIR --restart
 ```
 
