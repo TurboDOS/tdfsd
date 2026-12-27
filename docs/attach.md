@@ -46,6 +46,15 @@ number, as with ATTACH.COM: `B33` is `0121`. tdfsd logs the node of every
 machine that connects (`is node 0x0121 (assigned)`); a `peer` line or
 `nodefile` in tdfsd.conf keeps it the same.
 
+If it does not connect:
+
+* `cannot reach tdfsd ... Connection refused`: that tdfsd takes no TCP
+  connections. Set `listen = 127.0.0.1:7010` in its configuration and restart
+  it. The restart interrupts every machine it serves.
+* `no machine 0332`: no machine has that node, or its system lacks NETSVC.
+  Look for `is node` in tdfsd's log, and don't convert the number: node `0320`
+  is `D32` in the letter form, not `0332`.
+
 | Option | Meaning |
 | --- | --- |
 | `-s HOST:PORT` | tdfsd's TCP address (its `listen`), default `127.0.0.1:7010` |
