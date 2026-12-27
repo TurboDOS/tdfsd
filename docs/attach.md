@@ -64,9 +64,16 @@ If it does not connect:
 | `-f` | end the session of whoever is attached, then attach. With several sessions: take the one of `-n` from whoever has it |
 | `-n N`, `--new`, `--as NAME` | see [Machines with several sessions](#machines-with-several-sessions) |
 | `-e KEY` | the escape key, default `^]` |
+| `-b KEY` | what the Backspace key types, default `^H`. `-b ^?` sends DEL, for programs that want it |
 | `--attention KEY` | the attention key of a machine with the old module, default `^S` |
 
-On a terminal every key goes to the machine except the escape key, Ctrl-]:
+The Backspace key of a Linux terminal sends DEL (7FH). tdattach sends Ctrl-H
+(08H) in its place, because some CP/M programs take DEL for a teletype's rubout:
+MBASIC prints the deleted characters again instead of erasing them. The
+TurboDOS prompt takes either.
+
+On a terminal every other key goes to the machine unchanged, except the escape
+key, Ctrl-]:
 
 | Keys | Meaning |
 | --- | --- |

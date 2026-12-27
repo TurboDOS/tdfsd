@@ -5,7 +5,9 @@ is tested by qemu_gate7.py.
     python3 tests/test_attach.py       (from the repository root, after make)
 """
 import os
+import pty
 import re
+import select
 import struct
 import subprocess
 import sys
@@ -219,6 +221,29 @@ class AttachTests(unittest.TestCase):
         s = self.slave()
         self.assertIn(b"has only one session", self.tool(s.m.assigned, "-n", "2", "-c", "").stderr)
         self.assertIsNone(s.owner)
+
+    def test_keys(self):
+        """On a terminal Backspace (DEL) types ^H, or what -b says."""
+        for args, want in (([], b"AB\x08C\x08"), (["-b", "^?"], b"AB\x7fC\x08")):
+            s = self.slave()
+            s.refuse = 0
+            ours, theirs = pty.openpty()
+            p = subprocess.Popen([os.path.join(ROOT, "scripts", "tdattach"), "-s", "127.0.0.1:%d" % self.srv.port,
+                                  "%04X" % s.m.assigned] + args, stdin=theirs, stdout=theirs, stderr=theirs)
+            os.close(theirs)
+            try:
+                seen = b""
+                while b"to detach." not in seen:
+                    self.assertTrue(select.select([ours], [], [], 10)[0], seen)
+                    seen += os.read(ours, 1024)
+                os.write(ours, b"AB\x7fC\x08\x1dd")
+                self.assertEqual(p.wait(10), 0)
+            finally:
+                p.kill()
+                p.wait()
+                os.close(ours)
+            self.assertEqual(s.typed, want)
+            self.assertIsNone(s.owner)
 
     def test_no_prompt(self):
         s = self.slave()

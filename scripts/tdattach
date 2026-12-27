@@ -25,6 +25,7 @@ ATTACHED, LEFT, NONE, BUSY, GONE = 0xFB, 0xFC, 0xFD, 0xFE, 0xFF
 NEW, FORCE = 1, 2           # how to choose a session (version 3)
 WAITS = 2                   # state of a session: left by its user
 NOCHAR = 0xFF
+DEL = 0x7F                  # what the Backspace key of a Linux terminal sends
 MAXTEXT = 32                # characters typed at once (version 3)
 
 stopped = []                # signals that ask us to end
@@ -289,6 +290,8 @@ def node_arg(s):
 
 
 def key_arg(s):
+    if s == "^?":
+        return DEL
     if re.fullmatch(r"\^[@-_a-z]", s):
         return ord(s[1].upper()) & 0x1F
     if len(s) == 1 and s.isascii():
@@ -374,7 +377,7 @@ def interactive(ses, args):
                     if k == esc:
                         command = True
                     elif k != NOCHAR:
-                        typed.append(k)
+                        typed.append(args.backspace if k == DEL else k)
                     continue
                 command = False
                 c = chr(k).lower()
@@ -460,6 +463,8 @@ def main():
     ap.add_argument("--as", dest="name", metavar="NAME", help="your name, to find the session you left (default: your login)")
     ap.add_argument("-e", "--escape", type=key_arg, default="^]", metavar="KEY",
                     help="key that starts a tdattach command (default %(default)s)")
+    ap.add_argument("-b", "--backspace", type=key_arg, default="^H", metavar="KEY",
+                    help="what the Backspace key types (default %(default)s; ^? for programs that want DEL)")
     ap.add_argument("--attention", type=key_arg, default="^S", metavar="KEY",
                     help="attention key of a machine with the ATTACH of 1985 (default %(default)s)")
     args = ap.parse_args()
