@@ -38,6 +38,7 @@ It is a Python 3 script without other requirements.
 scripts/tdattach 0121                     # use the console of node 0121
 scripts/tdattach -c 'DIR A:' 0121         # type a line, print the answer, end
 scripts/tdattach --status 0121            # is somebody attached?
+scripts/tdattach -n 3 0329                # session 3 of a machine with several
 ```
 
 The node is hexadecimal, as in `.PAR` files, or a circuit letter and a decimal
@@ -45,17 +46,34 @@ number, as with ATTACH.COM: `B33` is `0121`. tdfsd logs the node of every
 machine that connects (`is node 0x0121 (assigned)`); a `peer` line or
 `nodefile` in tdfsd.conf keeps it the same.
 
+If it does not connect:
+
+* `cannot reach tdfsd ... Connection refused`: that tdfsd takes no TCP
+  connections. Set `listen = 127.0.0.1:7010` in its configuration and restart
+  it. The restart interrupts every machine it serves.
+* `no machine 0332`: no machine has that node, or its system lacks NETSVC.
+  Look for `is node` in tdfsd's log, and don't convert the number: node `0320`
+  is `D32` in the letter form, not `0332`.
+
 | Option | Meaning |
 | --- | --- |
 | `-s HOST:PORT` | tdfsd's TCP address (its `listen`), default `127.0.0.1:7010` |
 | `-c LINE` | type LINE and Return, print what comes until the next prompt. May be repeated |
 | `-p REGEX`, `-t SEC` | with `-c`: what a prompt looks like at the end of the output (default the TurboDOS prompt, such as `0A}` or `0C>`), and how long to wait for it (60 s) |
-| `--status` | only say whether somebody is attached, and which node |
-| `-f` | end the session of whoever is attached, then attach |
+| `--status` | only say whether somebody is attached, and which node. With several sessions: list them |
+| `-f` | end the session of whoever is attached, then attach. With several sessions: take the one of `-n` from whoever has it |
+| `-n N`, `--new`, `--as NAME` | see [Machines with several sessions](#machines-with-several-sessions) |
 | `-e KEY` | the escape key, default `^]` |
+| `-b KEY` | what the Backspace key types, default `^H`. `-b ^?` sends DEL, for programs that want it |
 | `--attention KEY` | the attention key of a machine with the old module, default `^S` |
 
-On a terminal every key goes to the machine except the escape key, Ctrl-]:
+The Backspace key of a Linux terminal sends DEL (7FH). tdattach sends Ctrl-H
+(08H) in its place, because some CP/M programs take DEL for a teletype's rubout:
+MBASIC prints the deleted characters again instead of erasing them. The
+TurboDOS prompt takes either.
+
+On a terminal every other key goes to the machine unchanged, except the escape
+key, Ctrl-]:
 
 | Keys | Meaning |
 | --- | --- |
@@ -67,11 +85,28 @@ On a terminal every key goes to the machine except the escape key, Ctrl-]:
 The exit status is 0, or 1 when something went wrong, for example when there
 was no prompt in time.
 
+## Machines with several sessions
+
+The Min-eZ system `TDATT` (`Min-Ez/` in TurboDOS/TurboDOS_Z80) has sessions
+without a terminal, only for people who attach. Its module `EZATT` takes the
+place of ATTACH and has version 3 of the calls.
+
+* `tdattach NODE` goes back to the session you left, or else gives you the first
+  free one. It finds yours by your name: your login, or `--as NAME`, of which 8
+  characters count. `--new` gives a free one in any case, `-n N` session N.
+* After Ctrl-] `d`, or when the connection is lost, the session goes on, with
+  the program that runs in it. The last 255 characters of output wait for you.
+* It is free for others after `LOGOFF`, when nobody is attached. Until then
+  another name gets it only with `-f -n N`. The name is no protection, because
+  `--as` takes any: log off when you are done.
+* There is no local console, so Ctrl-] `l` does nothing.
+
 ## Who may attach
 
 Nobody is asked for a password. Whoever can open tdfsd's TCP port or runs a
 program on a machine of the network can attach to every machine that has
-ATTACH, and is then logged on as whoever is logged on there. Keep `listen` on
+ATTACH, and is then logged on as whoever is logged on there. Sessions of their own can start
+with LOGON, which asks for a password (`TDATT` does). Keep `listen` on
 `127.0.0.1` (the default) or behind a firewall. The local console does not
 show that somebody is attached, but everything they do appears on it unless
 they lock it.
@@ -94,6 +129,7 @@ they lock it.
 
 ## The calls
 
-The header of `turbodos/ATTACH.A` describes the T-functions.
+The header of `turbodos/ATTACH.A` describes the T-functions, that of `EZATT.MAC`
+version 3.
 `tests/test_attach.py` tests tdattach against a simulated machine, and
 `tests/qemu_gate7.py` tests both in QEMU.

@@ -2,10 +2,11 @@
 """tdattach: use the console of a TurboDOS machine from Linux.
 
 The machine needs the module ATTACH (turbodos/ATTACH.A, or the one of 1985)
-and a link to tdfsd. tdattach joins tdfsd as one more machine and calls
+or, with several sessions, EZATT (TurboDOS_Z80), and a link to tdfsd. tdattach joins tdfsd as one more machine and calls
 ATTACH with T-function 41. See docs/attach.md.
 """
 import argparse
+import getpass
 import os
 import re
 import select
@@ -20,8 +21,12 @@ DATA, ACK, HELLO, PING, PONG, UNREACH = 1, 2, 3, 4, 5, 6
 POLLED, ASSIGN = 1, 2
 RETRY, TRIES = 0.5, 6       # as the TurboDOS drivers: send again after 500 ms
 ANSWER = 10.0               # seconds to wait for a reply
-ATTACHED, BUSY, GONE = 0xFB, 0xFE, 0xFF
+ATTACHED, LEFT, NONE, BUSY, GONE = 0xFB, 0xFC, 0xFD, 0xFE, 0xFF
+NEW, FORCE = 1, 2           # how to choose a session (version 3)
+WAITS = 2                   # state of a session: left by its user
 NOCHAR = 0xFF
+DEL = 0x7F                  # what the Backspace key of a Linux terminal sends
+MAXTEXT = 32                # characters typed at once (version 3)
 
 stopped = []                # signals that ask us to end
 
@@ -152,54 +157,100 @@ class Link:
         return (r[0x0B] if len(r) > 0x0B else GONE), r[0x13:0x13 + 128].ljust(128, b"\0")
 
 
-class Session:
-    """An attached console."""
+class Info:
+    """What version 3 says of a session, or version 2 of the console."""
 
-    def __init__(self, link, node, force=False):
+    def __init__(self, r):
+        self.version, self.owner, self.tick_limit = 1, 0, 0
+        self.session, self.returned, self.lost, self.count, self.first, self.name, self.user = 0, False, False, 0, 0, "", 0
+        if r[:6] == b"ATTACH" and r[6] >= 2:
+            self.version = r[6]
+            self.owner, _, self.tick_limit = struct.unpack("<HHH", r[8:14])
+        if self.version >= 3:
+            self.session, self.count, self.first, self.user = r[14], r[16], r[17], r[26]
+            self.returned, self.lost = bool(r[15] & 1), bool(r[15] & 2)
+            self.name = r[18:26].rstrip(b"\0 ").decode("latin-1")
+
+    def who(self):
+        return " ".join(filter(None, (self.name, "at %04X" % self.owner if self.owner else "")))
+
+
+class Session:
+    """An attached console. NUMBER 0 lets the machine choose: the session that
+    NAME has left, else a free one."""
+
+    def __init__(self, link, node, name="", number=0, how=0):
         self.link, self.node = link, node
+        self.name = name.encode("latin-1", "replace")[:8].ljust(8, b"\0")
         self.on = False
+        self.number, self.version = 0, 1
         al, _ = link.tfunc(node, 41, 0, 0, b"ATTACH\0\0")
         if al == GONE:
             raise Failure("no machine %04X, or it does not serve requests (NETSVC)" % node)
         if al == 0:
             raise Failure("machine %04X has no ATTACH module" % node)
         self.base = al
-        al, r = self.attach()
-        if al == BUSY and force:
+        al, info = self.attach(number, how)
+        if al == BUSY and how & FORCE and info.version < 3:
             self.call(0, 0, b"")        # does not say who: ends any session
-            al, r = self.attach()
-        self.version, self.owner, self.tick_limit = 1, 0, 0
-        if r[:6] == b"ATTACH" and r[6] >= 2:
-            self.version = r[6]
-            self.owner, _, self.tick_limit = struct.unpack("<HHH", r[8:14])
-        self.busy = al == BUSY
-        if al not in (ATTACHED, BUSY):
+            al, info = self.attach()
+        if al not in (ATTACHED, LEFT, NONE, BUSY):
             raise Failure("ATTACH on machine %04X answered %02X" % (node, al))
-        self.on = not self.busy
+        self.info, self.version, self.owner = info, info.version, info.owner
+        self.on = al == ATTACHED
+        self.busy = al == BUSY
+        self.state = al
+        if self.on:
+            self.number = info.session
+        self.skip = info.lost           # the output begins in the middle of a line
         self.last = time.monotonic()
 
     def call(self, fn, bh=0, record=None):
-        if record is None:
-            record = b"FROM" + struct.pack("<H", self.link.node)    # who calls
+        if record is None:              # who calls
+            record = b"FROM" + struct.pack("<HB", self.link.node, self.number)
         return self.link.tfunc(self.node, 41, self.base + fn, bh, record)
 
-    def attach(self):
-        return self.call(0, 0xFF)
+    def attach(self, number=0, how=0):
+        al, r = self.call(0, 0xFF, b"FROM" + struct.pack("<HBB", self.link.node, number, how) + self.name)
+        return al, Info(r)
+
+    def sessions(self):
+        """(state, Info) of each session: version 3."""
+        for n in range(self.info.first, self.info.first + self.info.count):
+            al, r = self.call(5, n)
+            if al != GONE:
+                yield al, Info(r)
 
     def io(self, ch=NOCHAR):
         """Type CH (or nothing) and fetch output: (taken, output)."""
+        n, out = self.type([] if ch == NOCHAR else [ch])
+        return n > 0 or ch == NOCHAR, out
+
+    def type(self, typed):
+        """Type the first of TYPED (or nothing) and fetch output: (number of
+        characters taken, output)."""
         if stopped:
             raise Failure("stopped by signal %d" % stopped[0])
-        al, r = self.call(1, ch)
-        if al == GONE and time.monotonic() - self.last > 2 and self.attach()[0] == ATTACHED:
+        if self.version >= 3:           # several at a time
+            text = bytes(typed[:MAXTEXT])
+            ch, n = NOCHAR, len(text)
+            rec = b"FROM" + struct.pack("<HB9xB", self.link.node, self.number, n) + text
+        else:
+            ch, n, rec = typed[0] if typed else NOCHAR, min(1, len(typed)), None
+        al, r = self.call(1, ch, rec)
+        if al == GONE and time.monotonic() - self.last > 2 and self.attach(self.number)[0] == ATTACHED:
             # The machine gave up on us while we were stopped (^Z, a
             # computer asleep), and nobody else came: go on.
-            al, r = self.call(1, ch)
+            al, r = self.call(1, ch, rec)
         if al == GONE:
             self.on = False
             raise Failure("the machine ended the session (it restarted, or somebody else took the console)")
         self.last = time.monotonic()
-        return al == 0, r[1:1 + min(r[0], 127)]
+        out = r[1:1 + min(r[0], 127)]
+        if self.skip and out:
+            self.skip = False
+            out = out[out.find(b"\n") + 1:]
+        return n if al == 0 else 0, out
 
     def attention(self, fallback):
         if self.version >= 2:
@@ -208,6 +259,16 @@ class Session:
 
     def lock(self):
         self.call(3, 0xFF)
+
+    def leave(self):
+        """Detach, and say so if the session goes on with the user logged on."""
+        if self.version < 3 or not self.on:
+            return
+        self.on = False
+        self.call(0)
+        al, r = self.call(5, self.number)
+        if al == WAITS:
+            print("Session %d goes on. tdattach %04X takes you back to it." % (self.number, self.node))
 
     def end(self):
         """Detach, and let the machine forget us (T-function 0)."""
@@ -229,6 +290,8 @@ def node_arg(s):
 
 
 def key_arg(s):
+    if s == "^?":
+        return DEL
     if re.fullmatch(r"\^[@-_a-z]", s):
         return ord(s[1].upper()) & 0x1F
     if len(s) == 1 and s.isascii():
@@ -243,6 +306,26 @@ def server_arg(s):
     if not port.isdigit():
         raise argparse.ArgumentTypeError("%r is not HOST:PORT" % s)
     return host or "127.0.0.1", int(port)
+
+
+def list_sessions(ses):
+    for state, i in ses.sessions():
+        print("%04X session %d: %s" % (ses.node, i.session, ("free", "in use by " + (i.who() or "somebody"),
+              "left by %s, still logged on in user area %d" % (i.name or "somebody", i.user))[state]))
+
+
+def refusal(ses, args):
+    """Why there is no session."""
+    i = ses.info
+    if ses.version < 3:
+        return "somebody is attached already%s (-f ends their session)" % (" by %04X" % i.owner if i.owner else "")
+    if ses.state == NONE:
+        return "no session %d: machine %04X has %d to %d" % (args.session, args.node, i.first, i.first + i.count - 1)
+    if ses.state == LEFT:
+        return "session %d was left by %s, who is still logged on (-f takes it)" % (i.session, i.name or "somebody")
+    if i.session:
+        return "session %d is in use by %s (-f takes it)" % (i.session, i.who() or "somebody")
+    return "no session is free (--status shows them)"
 
 
 def key_name(k):
@@ -265,21 +348,25 @@ def interactive(ses, args):
     esc = args.escape
     help_text = ("\r\n%s then: a attention, l lock the local console, d detach, "
                  "%s send %s\r\n" % ((key_name(esc),) * 3))
+    if ses.version >= 3:
+        help_text = help_text.replace("l lock the local console, ", "")
     say = lambda s: os.write(2, s.encode())
     old = termios.tcgetattr(0)
     typed, command, ses.active = bytearray(), False, time.monotonic()
     try:
         tty.setraw(0, termios.TCSADRAIN)    # keep what was typed already
-        say("Attached to %04X. %s ? for help, %s d to detach.\r\n" % (ses.node, key_name(esc), key_name(esc)))
+        say("Attached to %04X%s. %s ? for help, %s d to detach.\r\n" % (
+            ses.node, ses.number and ", session %d%s" % (ses.number, " again" if ses.info.returned else "") or "",
+            key_name(esc), key_name(esc)))
         while True:
-            taken, out = ses.io(typed[0] if typed else NOCHAR)
-            if typed and taken:
-                del typed[0]
+            taken, out = ses.type(typed)
+            if taken:
+                del typed[:taken]
                 ses.active = time.monotonic()
             if out:
                 show(out)
                 ses.active = time.monotonic()
-            busy = out or (typed and taken)
+            busy = out or taken
             if not select.select([0], [], [], 0 if busy else pause(ses))[0]:
                 continue
             keys = os.read(0, 1024)
@@ -290,7 +377,7 @@ def interactive(ses, args):
                     if k == esc:
                         command = True
                     elif k != NOCHAR:
-                        typed.append(k)
+                        typed.append(args.backspace if k == DEL else k)
                     continue
                 command = False
                 c = chr(k).lower()
@@ -300,10 +387,16 @@ def interactive(ses, args):
                     typed.clear()
                     if not ses.attention(args.attention):
                         say("\r\n[attention not taken]\r\n")
-                elif c == "l":
+                elif c == "l" and ses.version < 3:
                     ses.lock()
                     say("\r\n[local console locked until you detach]\r\n")
                 elif c in "dq":
+                    while typed:            # what was typed before it still counts
+                        taken, out = ses.type(typed)
+                        del typed[:taken]
+                        show(out)
+                        if not taken:
+                            break
                     say("\r\n")
                     return
                 else:
@@ -324,10 +417,9 @@ def run_commands(ses, args):
             raise Failure("only 8-bit characters can be typed: %r" % cmd)
         got, quiet = bytearray(), None
         while True:
-            sent = bool(typed)
-            taken, out = ses.io(typed[0] if typed else NOCHAR)
-            if sent and taken:
-                del typed[0]
+            taken, out = ses.type(typed)
+            if taken:
+                del typed[:taken]
                 if not typed:
                     got.clear()         # a prompt from before does not count
             now = time.monotonic()
@@ -343,7 +435,7 @@ def run_commands(ses, args):
                     break
             if now > end:
                 raise Failure("no prompt within %g seconds after %r" % (args.timeout, cmd))
-            if not out and not (sent and taken):
+            if not out and not taken:
                 time.sleep(pause(ses))
     show(b"\r\n" if os.isatty(1) else b"\n")
 
@@ -362,10 +454,17 @@ def main():
                          "(default %(default)s, the TurboDOS prompt)")
     ap.add_argument("-t", "--timeout", type=float, default=60, metavar="SEC",
                     help="with -c: give up after SEC seconds per command (default %(default)g)")
-    ap.add_argument("--status", action="store_true", help="only say whether somebody is attached")
-    ap.add_argument("-f", "--force", action="store_true", help="end the session of whoever is attached first")
+    ap.add_argument("--status", action="store_true", help="only say whether somebody is attached, and list the sessions")
+    ap.add_argument("-f", "--force", action="store_true", help="end the session of whoever is attached first, "
+                    "or take the session of -n from whoever has it")
+    ap.add_argument("-n", "--session", type=int, default=0, metavar="N",
+                    help="on a machine with several sessions: use session N, not the one you left or a free one")
+    ap.add_argument("--new", action="store_true", help="use a free session, even if you left one")
+    ap.add_argument("--as", dest="name", metavar="NAME", help="your name, to find the session you left (default: your login)")
     ap.add_argument("-e", "--escape", type=key_arg, default="^]", metavar="KEY",
                     help="key that starts a tdattach command (default %(default)s)")
+    ap.add_argument("-b", "--backspace", type=key_arg, default="^H", metavar="KEY",
+                    help="what the Backspace key types (default %(default)s; ^? for programs that want DEL)")
     ap.add_argument("--attention", type=key_arg, default="^S", metavar="KEY",
                     help="attention key of a machine with the ATTACH of 1985 (default %(default)s)")
     args = ap.parse_args()
@@ -373,6 +472,15 @@ def main():
         ap.error("--status goes with neither --force nor -c")
     if not args.status and not args.command and not os.isatty(0):
         ap.error("standard input is not a terminal: use -c")
+    if not 0 <= args.session < 255:
+        ap.error("-n: there is no session %d" % args.session)
+    if args.new and args.session:
+        ap.error("--new does not go with -n")
+    if args.name is None:
+        try:
+            args.name = getpass.getuser()
+        except (KeyError, OSError):     # no name for this user id
+            args.name = "uid%d" % os.getuid()
     try:
         re.compile(args.prompt)
     except re.error as e:
@@ -385,16 +493,25 @@ def main():
     status = 0
     try:
         link = Link(*args.server)
-        ses = Session(link, args.node, args.force)
-        by = " by %04X" % ses.owner if ses.owner else ""
-        if args.status:
+        how = (NEW if args.new else 0) | (FORCE if args.force else 0)
+        # Nobody has session 255: version 3 then only describes itself
+        ses = Session(link, args.node, args.name, 255 if args.status else args.session, how)
+        if args.status and ses.version >= 3:
+            list_sessions(ses)
+        elif args.status:
+            by = " by %04X" % ses.info.owner if ses.info.owner else ""
             print("%04X: ATTACH version %d, %s" % (args.node, ses.version, "in use" + by if ses.busy else "free"))
-        elif ses.busy:
-            raise Failure("somebody is attached already%s (-f ends their session)" % by)
+        elif not ses.on:
+            raise Failure(refusal(ses, args))
+        elif args.session and ses.version < 3:
+            raise Failure("machine %04X has only one session" % args.node)
+        elif args.force and ses.version >= 3 and not args.session:
+            raise Failure("this machine has several sessions: say with -n which one to take")
         elif args.command:
             run_commands(ses, args)
         else:
             interactive(ses, args)
+            ses.leave()
     except Failure as e:
         print("tdattach: %s" % e, file=sys.stderr)
         status = 1

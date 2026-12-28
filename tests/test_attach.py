@@ -5,7 +5,9 @@ is tested by qemu_gate7.py.
     python3 tests/test_attach.py       (from the repository root, after make)
 """
 import os
+import pty
 import re
+import select
 import struct
 import subprocess
 import sys
@@ -88,6 +90,67 @@ class Slave(threading.Thread):
         return al
 
 
+class Sessions(Slave):
+    """Version 3: sessions 2 to 4, as EZATT of the Min-eZ has them."""
+
+    def __init__(self, port):
+        self.s = {n: dict(state=0, node=0, name=b"", out=bytearray(b"half a line\r\n0A}"), lost=0) for n in (2, 3, 4)}
+        super().__init__(port, version=3)
+        self.refuse = 1
+
+    def describe(self, rec, n, back=0):
+        x = self.s.get(n, dict(node=0, name=b"", lost=0))
+        rec[:27] = (b"ATTACH" + struct.pack("<BBHHHBBBB", 3, 6, x["node"], self.m.assigned, 600, n if n in self.s else 0,
+                                            back | x["lost"] << 1, 3, 2) + x["name"].ljust(8, b"\0") + b"\0")
+
+    def function(self, fn, bh, rec):
+        assert rec[:4] == b"FROM"
+        node, n, how = struct.unpack("<HBB", rec[4:8])
+        name = bytes(rec[8:16]).rstrip(b"\0")
+        if fn == 5:
+            self.describe(rec, bh)
+            return self.s[bh]["state"] if bh in self.s else 0xFF
+        if fn == 0 and bh == 0xFF:
+            back = 0
+            if n == 0:
+                left = [k for k, x in self.s.items() if x["state"] == 2 and x["name"] == name and not how & 1]
+                n = (left + [k for k, x in self.s.items() if x["state"] == 0] + [0])[0]
+                if not n:
+                    self.describe(rec, 0)
+                    return 0xFE
+                back = bool(left)
+            elif n not in self.s:
+                self.describe(rec, 0)
+                return 0xFD
+            elif self.s[n]["state"] == 1 and not how & 2:
+                self.describe(rec, n)
+                return 0xFE
+            elif self.s[n]["state"] == 2 and self.s[n]["name"] != name and not how & 2:
+                self.describe(rec, n)
+                return 0xFC
+            self.s[n].update(state=1, node=node, name=name)
+            self.describe(rec, n, back)
+            self.s[n]["lost"] = 0
+            return 0xFB
+        x = self.s.get(n)
+        if not x or x["state"] != 1 or x["node"] != node:
+            return 0xFE if fn == 0 else 0xFF
+        if fn == 0:
+            x.update(state=2, node=0)
+            return 0xFF
+        assert (fn, bh) == (1, 0xFF)        # characters come in the record
+        text, al = bytes(rec[17:17 + rec[16]]), 0
+        if text and self.refuse:
+            self.refuse, al = self.refuse - 1, 1
+        else:
+            self.typed += text
+            x["out"] += text.replace(b"\r", b"\r\n0A}")
+        k = min(127, len(x["out"]))
+        rec[0:1 + k] = bytes([k]) + x["out"][:k]
+        del x["out"][:k]
+        return al
+
+
 class AttachTests(unittest.TestCase):
     def setUp(self):
         self.srv = Tdfsd()
@@ -127,6 +190,60 @@ class AttachTests(unittest.TestCase):
         self.assertIn(b"attached already by 0199", r.stderr)
         self.assertEqual(self.tool(s.m.assigned, "-f", "-c", "DIR").returncode, 0)
         self.assertIsNone(s.owner)
+
+    def test_sessions(self):
+        """Version 3: a free session, back to one's own, other people's."""
+        s = Sessions(self.srv.port)
+        s.start()
+        self.addCleanup(s.stop)
+        ask = lambda *a: self.tool(s.m.assigned, *a)
+        self.assertEqual(ask("--status").stdout.count(b": free\n"), 3)
+        long = "X" * 100                    # more than fits in one request
+        self.assertEqual(ask("--as", "john", "-c", long).stdout, b"half a line\r\n0A}" + long.encode() + b"\r\n0A}\n")
+        self.assertEqual(s.typed, long.encode() + b"\r")
+        self.assertRegex(ask("--status").stdout, rb"session 2: left by john, still logged on in user area 0")
+        s.s[2].update(out=bytearray(b"cut off\r\n0A}"), lost=1)
+        self.assertEqual(ask("--as", "john", "-c", "Y").stdout, b"0A}Y\r\n0A}\n")
+        ask("--as", "john", "--new", "-c", "")
+        self.assertEqual([x["name"] for x in s.s.values()], [b"john", b"john", b""])
+        r = ask("--as", "mary", "-n", "2", "-c", "")
+        self.assertIn(b"session 2 was left by john", r.stderr)
+        self.assertEqual((r.returncode, s.s[2]["state"]), (1, 2))
+        self.assertEqual(ask("--as", "mary", "-f", "-n", "2", "-c", "").returncode, 0)
+        self.assertEqual(s.s[2]["name"], b"mary")
+        self.assertIn(b"has 2 to 4", ask("-n", "1", "-c", "").stderr)
+        for x in s.s.values():
+            x.update(state=1, node=0x0199)
+        self.assertIn(b"session 2 is in use by mary at 0199", ask("-n", "2", "-c", "").stderr)
+        self.assertIn(b"no session is free", ask("-c", "").stderr)
+
+    def test_one_session(self):
+        s = self.slave()
+        self.assertIn(b"has only one session", self.tool(s.m.assigned, "-n", "2", "-c", "").stderr)
+        self.assertIsNone(s.owner)
+
+    def test_keys(self):
+        """On a terminal Backspace (DEL) types ^H, or what -b says."""
+        for args, want in (([], b"AB\x08C\x08"), (["-b", "^?"], b"AB\x7fC\x08")):
+            s = self.slave()
+            s.refuse = 0
+            ours, theirs = pty.openpty()
+            p = subprocess.Popen([os.path.join(ROOT, "scripts", "tdattach"), "-s", "127.0.0.1:%d" % self.srv.port,
+                                  "%04X" % s.m.assigned] + args, stdin=theirs, stdout=theirs, stderr=theirs)
+            os.close(theirs)
+            try:
+                seen = b""
+                while b"to detach." not in seen:
+                    self.assertTrue(select.select([ours], [], [], 10)[0], seen)
+                    seen += os.read(ours, 1024)
+                os.write(ours, b"AB\x7fC\x08\x1dd")
+                self.assertEqual(p.wait(10), 0)
+            finally:
+                p.kill()
+                p.wait()
+                os.close(ours)
+            self.assertEqual(s.typed, want)
+            self.assertIsNone(s.owner)
 
     def test_no_prompt(self):
         s = self.slave()
