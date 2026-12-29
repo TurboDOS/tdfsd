@@ -1719,6 +1719,27 @@ static void put_word(uint8_t *p, unsigned v)
     p[1] = (v >> 8) & 0xFF;
 }
 
+/* FATDIR function 2 with DH = 1: free space and size of the drive in K, 32 bits
+ * each. T19 can't say more than 128 MB. A size of 0 means "not available", as
+ * in systems without this call. */
+static void space_info(int drv, uint8_t *rec)
+{
+    struct statvfs sv;
+    uint64_t t = 0, f = 0;
+    if (statvfs(cfg.drive[drv], &sv) == 0) {
+        t = (uint64_t)sv.f_blocks * sv.f_frsize / 1024;
+        f = cfg.drive_ro[drv] ? 0 : (uint64_t)sv.f_bavail * sv.f_frsize / 1024;
+    }
+    if (t > 0xFFFFFFFF)
+        t = 0xFFFFFFFF;
+    if (f > t)
+        f = t;
+    put_word(rec + 0, f & 0xFFFF);
+    put_word(rec + 2, (f >> 16) & 0xFFFF);
+    put_word(rec + 4, t & 0xFFFF);
+    put_word(rec + 6, (t >> 16) & 0xFFFF);
+}
+
 /* ---- FATDIR (T-function 41) native Linux directory support ---------------- */
 
 #define FATDIR_BASE 1
@@ -2217,7 +2238,9 @@ static int t_userfn(struct rq *q)
         memcpy(q->rec, out, strlen(out) + 1);
         return 0;
     }
-    case 2: /* PROBE */
+    case 2: /* PROBE; DH = 1 also returns the free space and the size in K */
+        if (r[M_DH] == 1)
+            space_info(drv, q->rec);
         return 0;
     case 3: { /* MKDIR */
         if (cfg.drive_ro[drv])

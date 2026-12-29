@@ -939,6 +939,22 @@ class FsTest(unittest.TestCase):
             self.assertEqual(self.fatdir(1), (0, b"\\" + d.replace(b"/", b"\\")), d)
         self.assertEqual(self.fatdir(0, b"/")[0], 0)
 
+    def test_free_space_over_128_mb(self):
+        """FATDIR function 2 with DH = 1: free space and size in K"""
+        def probe(drive, dh):
+            body = bytearray([0, 41, 0x10 | drive, 0, dh, 3, 0, 0x20]) + b"\xAA" * 128
+            r = self.p.request(P.message(fcd=0x50, body=body))
+            self.assertEqual(r[M_AL], 0)
+            return bytes(r[0x13:0x13 + 128])
+        self.assertIn(probe(0, 0), (b"", b"\xAA" * 128))      # as before: no record
+        sv = os.statvfs(self.a)
+        rec = probe(0, 1)
+        free, total = struct.unpack_from("<II", rec)
+        self.assertEqual(total, min(sv.f_blocks * sv.f_frsize // 1024, 0xFFFFFFFF))
+        self.assertLess(abs(free - min(sv.f_bavail * sv.f_frsize // 1024, 0xFFFFFFFF)), 65536)
+        self.assertEqual(rec[8:], b"\xAA" * 120)
+        self.assertEqual(struct.unpack_from("<I", probe(1, 1))[0], 0)  # B: is read-only
+
     def test_unreach_forgets_the_node(self):
         """A master sends UNREACH for a CPU of its own that it starts again"""
         def on(oid, sub, path=b""):
