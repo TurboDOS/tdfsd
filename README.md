@@ -90,8 +90,9 @@ with Ethernet boot) are done.
   emu2-cpm86, so the filesystem needs user xattrs (ext4, xfs, btrfs).
 * The directory TurboDOS sees is synthesized: 2K blocks, one directory
   entry per 16K extent, a volume label named after the host directory, and
-  free space from `statvfs` (capped at 128 MB, the most a 2K-block TurboDOS
-  disk can hold).
+  free space from `statvfs`. T-function 19 can't say more than 128 MB with 2K
+  blocks. Function 2 of FATDIR with DH = 1 returns the real free space and size
+  in K (at most 4 TB), and `DIR` shows it. An older `DIR` shows 131,068K.
 * Open files are tracked by a token tdfsd stores in the FCB allocation map.
   After a tdfsd restart an old token reopens the file by name, once: a
   client that keeps sending the old token gets the same handle.
