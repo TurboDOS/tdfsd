@@ -723,18 +723,20 @@ static void fcb_set_rr(uint8_t *fcb, uint32_t r)
     fcb[F_R0 + 2] = (r >> 16) & 0xFF;
 }
 
+/* S2 is a full byte, as in FILMGR: 256 * 32 extents = 128 MB */
 static uint32_t fcb_seqpos(const uint8_t *fcb)
 {
-    uint32_t ext = (uint32_t)(fcb[F_S2] & 0x3F) * 32 + (fcb[F_EX] & 0x1F);
+    uint32_t ext = (uint32_t)fcb[F_S2] * 32 + (fcb[F_EX] & 0x1F);
     return ext * 128 + fcb[F_CR];
 }
 
 static void fcb_set_pos(uint8_t *fcb, uint32_t rec, uint32_t nrec)
 {
-    uint32_t ext = rec / 128;
+    /* after the last record: CR = 128 in the last extent, not back to 0 */
+    uint32_t ext = rec < MAXREC ? rec / 128 : MAXREC / 128 - 1;
     fcb[F_EX] = ext & 0x1F;
     fcb[F_S2] = (uint8_t)(ext >> 5);
-    fcb[F_CR] = rec % 128;
+    fcb[F_CR] = rec < MAXREC ? rec % 128 : 128;
     int64_t rc = (int64_t)nrec - (int64_t)ext * 128;
     fcb[F_RC] = rc <= 0 ? 0 : rc > 128 ? 128 : (uint8_t)rc;
 }
@@ -1184,7 +1186,7 @@ static int c_open(struct rq *q)
     uint32_t nrec = handle_nrec(h, &last);
     if (nrec == 0)
         last = lrbc_get(path); /* a sub-directory entry: its user number */
-    uint32_t ext = (uint32_t)(fcb[F_S2] & 0x3F) * 32 + (fcb[F_EX] & 0x1F);
+    uint32_t ext = (uint32_t)fcb[F_S2] * 32 + (fcb[F_EX] & 0x1F);
     if (q->fn != 44)
         ext = fcb[F_EX] & 0x1F; /* C15 zeroes S2; T44 does not */
     if (ext > 0 && ext * 128 >= nrec) {
@@ -1243,7 +1245,7 @@ static int c_make(struct rq *q)
         return 0xFF;
     for (int i = 1; i <= 11; i++)
         fcb[i] = (uint8_t)toupper(fcb[i] & 0x7F) | ((i >= 5 && i <= 8) ? (fcb[i] & 0x80) : 0);
-    uint32_t ext = (uint32_t)(q->fn == 45 ? (fcb[F_S2] & 0x3F) : 0) * 32 + (fcb[F_EX] & 0x1F);
+    uint32_t ext = (uint32_t)(q->fn == 45 ? fcb[F_S2] : 0) * 32 + (fcb[F_EX] & 0x1F);
     uint8_t cr = fcb[F_CR];
     fcb[F_S1] = 0;
     fcb_set_pos(fcb, ext * 128, 0);
@@ -1667,7 +1669,7 @@ static int c_search(struct rq *q, int first)
                 if (!all) {
                     if (fcb[F_EX] != '?' && (e[x].e[F_EX] != (fcb[F_EX] & 0x1F)))
                         continue;
-                    if (fcb[F_EX] != '?' && fcb[F_S2] != '?' && e[x].e[F_S2] != (fcb[F_S2] & 0x3F))
+                    if (fcb[F_EX] != '?' && fcb[F_S2] != '?' && e[x].e[F_S2] != fcb[F_S2])
                         continue;
                 }
                 ents[k++] = e[x];

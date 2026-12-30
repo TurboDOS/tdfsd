@@ -289,6 +289,30 @@ class FsTest(unittest.TestCase):
         al, f, r = self.call(35, fcb("BIG.DAT"))
         self.assertEqual(struct.unpack("<I", bytes(f[33:36]) + b"\0")[0], 4700)
 
+    def test_sequential_past_32_mb(self):
+        """S2 counts to 255, as in FILMGR: 128 MB, then full, never back to record 0."""
+        self.host("BIG.DAT", b"")
+        path = os.path.join(self.a, "BIG.DAT")
+        for rec in (64 * 4096, 128 * 4096, 0xFFFFF):  # 32 MB, 64 MB, the last one
+            with open(path, "wb") as h:
+                h.write(b"F" * 128)
+                h.truncate(rec * 128)
+            al, f, r = self.call(15, fcb("BIG.DAT"))
+            f[12], f[14], f[32] = (rec >> 7) & 31, rec >> 12, rec & 127
+            al, w, r = self.call(21, bytearray(f), rec=b"W" * 128)
+            self.assertEqual(al, 0)
+            with open(path, "rb") as h:
+                self.assertEqual(h.read(128), b"F" * 128, "record 0 was overwritten")
+                h.seek(rec * 128)
+                self.assertEqual(h.read(128), b"W" * 128)
+            al, f, r = self.call(20, f)
+            self.assertEqual((al, r[M_REC:M_REC + 128]), (0, b"W" * 128))
+            al, f, r = self.call(20, f)
+            self.assertEqual(al, 1)  # end of file
+        # no record after the last one, and no wrap to the first
+        self.assertEqual(self.call(21, w, rec=b"X" * 128)[0], 1)
+        os.unlink(path)
+
     def test_write_random_and_size(self):
         al, f, r = self.call(22, fcb("RAND.DAT"))
         f[33:36] = struct.pack("<I", 10)[:3]
