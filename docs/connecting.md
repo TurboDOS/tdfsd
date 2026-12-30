@@ -2,7 +2,8 @@
 
 A slave can reach tdfsd in four ways: a serial link, an NE2000 Ethernet card,
 a virtio-net card, or any network card whose boot ROM can start the PC over
-PXE. Section 5 covers a Z80 TurboDOS master on RomWBW,
+PXE. An S-100 machine with the WIZnet W5300 card has its own guide,
+[w5300.md](w5300.md). Section 5 covers a Z80 TurboDOS master on RomWBW,
 which reaches tdfsd over a serial link. Each way has its own system file and boot image. One
 tdfsd can serve all of them at once, because every boot loader asks for its
 own system file by suffix.
@@ -14,6 +15,8 @@ own system file by suffix.
 | NE2000, Ethernet boot | `OSSLAVEN.SYS` | `tdosbootE.img` | NE2000 | `isapc` |
 | virtio-net | `OSSLAVEV.SYS` | `tdosbootV.img` | serial | `pc` |
 | virtio-net, virtio boot | `OSSLAVEV.SYS` | `tdosbootW.img` | virtio-net | `pc` |
+| W5300 card | `OSSLAVE5.SYS` | `tdosboot5.img` | serial | `isapc`, see [w5300-agents.md](w5300-agents.md) |
+| W5300 card, Ethernet boot | `OSSLAVE5.SYS` | `tdosbootW53.img` | the card | the same |
 | PXE | `OSSLAVEU.SYS` | `bootund.0` (from a TFTP server) | the card's boot ROM | `pc` |
 
 COM1 is the TurboDOS console, except with PXE, where it is the PC's screen

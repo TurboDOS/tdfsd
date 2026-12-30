@@ -1,0 +1,70 @@
+; OSMAST5.PAR - example: a TurboDOS system with its own disks and console that
+; also reaches tdfsd over the S-100 Ethernet card (W5300). See docs/w5300.md.
+AUTUSR = 0x80		; no logon, user 0, privileged
+SRHDRV = 0x05		; search E: for commands  -> 0x01 if they are on your A:
+OSMLEN = (0x0600)	; 24K dynamic memory
+NMBCKT = 1
+CKTAST = (0x0110),(CKTDRA)	; circuit 1: the card. 0x0110 is this machine:
+HELNOD = (0x0110)		; each machine its own, below 0x0120, where the
+DEFDID = (0x0110)		; nodes start that tdfsd assigns. DEFDID = this
+				; machine, so that it also starts without tdfsd
+DSKAST = 0xFF,(0x0000)		; A: -> your disks, as 0,(DSKDRA)
+	 0xFF,(0x0000)		; B: -> 1,(DSKDRA)
+	 0xFF,(0x0000)		; C:
+	 0xFF,(0x0000)		; D:
+	 0x80,(0x0101)		; E: = tdfsd A
+	 0x81,(0x0101)		; F: = tdfsd B
+	 0x82,(0x0101)		; G: = tdfsd C
+	 0x83,(0x0101)		; H: = tdfsd D
+	 0x84,(0x0101)		; I: = tdfsd E
+	 0x85,(0x0101)		; J: = tdfsd F
+	 0xFF,(0x0000)		; K:
+	 0xFF,(0x0000)		; L:
+	 0xFF,(0x0000)		; M:
+	 0xFF,(0x0000)		; N:
+	 0xFF,(0x0000)		; O:
+	 0xFF,(0x0000)		; P:
+PTRAST = 0x80,(0x0101)		; printers: those of tdfsd
+	 0x81,(0x0101)
+	 0x82,(0x0101)
+	 0x83,(0x0101)
+	 0x84,(0x0101)
+	 0x85,(0x0101)
+	 0x86,(0x0101)
+	 0x87,(0x0101)
+	 0x88,(0x0101)
+	 0x89,(0x0101)
+	 0x8A,(0x0101)
+	 0x8B,(0x0101)
+	 0x8C,(0x0101)
+	 0x8D,(0x0101)
+	 0x8E,(0x0101)
+	 0x8F,(0x0101)
+QUEAST = 0x80,(0x0101)		; print queues: those of tdfsd
+	 0x81,(0x0101)
+	 0x82,(0x0101)
+	 0x83,(0x0101)
+	 0x84,(0x0101)
+	 0x85,(0x0101)
+	 0x86,(0x0101)
+	 0x87,(0x0101)
+	 0x88,(0x0101)
+	 0x89,(0x0101)
+	 0x8A,(0x0101)
+	 0x8B,(0x0101)
+	 0x8C,(0x0101)
+	 0x8D,(0x0101)
+	 0x8E,(0x0101)
+	 0x8F,(0x0101)
+; The card and the network (docs/w5300.md). These suit QEMU, where tdfsd is
+; reached at 127.0.0.1: on a real network set all of them.
+W5BASE = (0x0300)	; I/O base of the card
+W5TAKE = 0xFF		; keep the MAC, IP, mask and gateway that the network
+			; boot loader left in the chip, if there are any
+W5MAC = 0x02,0x00,0x54,0x44,0x53,0x01	; own MAC address
+W5IP = 192,168,0,53	; own IP address
+W5MASK = 255,255,255,0	; subnet mask
+W5GW = 192,168,0,1	; gateway
+W5PORT = (7012)		; own UDP port
+PEERIP = 127,0,0,1	; IP address of tdfsd
+PEERPT = (7011)		; UDP port of tdfsd

@@ -5,8 +5,10 @@
 #   scripts/sysgen.sh TOOLDIR [OUTDIR [SUFFIX]]
 #
 # SUFFIX Q (default) is the serial-link slave (CKTSER), N the NE2000 one
-# (CKTNE2), V the virtio-net one (CKTVIO). The modules assembled are the turbodos/*.A files that
-# OSSLAVEx.GEN names.
+# (CKTNE2), V the virtio-net one (CKTVIO), 5 the one for the S-100 card with a
+# W5300 (CKTW53). The modules assembled are the turbodos/*.A files that
+# OSSLAVEx.GEN names. OSNAME=OSMAST5 builds turbodos/OSMAST5.GEN instead, the
+# example of a system with its own disks that also has the W5300 card.
 #
 # TOOLDIR is the output of build/build-dist.sh in the TurboDOS86 repository:
 # TASM.CMD, TLINK.CMD, PACKAGE.CMD, the TurboDOS modules (.O), assembled from
@@ -18,7 +20,7 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 tools=$(cd "$1" && pwd)
 out=${2:-$here/build}
 sfx=${3:-Q}
-os=OSSLAVE$sfx
+os=${OSNAME:-OSSLAVE$sfx}
 emu=${EMU:-emu2}
 mkdir -p "$out"
 work=$(mktemp -d)

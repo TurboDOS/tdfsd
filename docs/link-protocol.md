@@ -307,6 +307,21 @@ tdfsd reaches the frames in one of three ways:
   CAP_NET_RAW), using the interface's own address. This is the path for a
   real PC with an NE2000-compatible card on the same Ethernet segment.
 
+### Ethernet in UDP (CKTW53)
+
+`CKTW53`, the driver for the S-100 card with a WIZnet W5300, sends these same
+frames in UDP datagrams to `ether = udp:HOST:PORT`, over a real network. So
+does CKTW55 in the RomWBW repository. The chip does IP, ARP and the UDP
+checksum. HELLO goes to tdfsd's IP address with the broadcast MAC address in
+the frame; the driver takes only datagrams that come from that address and
+port, with its own MAC address in the frame. tdfsd needs no root rights for
+this, and the machines may be on different networks.
+
+A board may have no clock to make a new boot id from. CKTW53 therefore says
+HELLO with one boot id, waits for the answer, changes the id and says HELLO
+again. Whatever id tdfsd knew, it sees a change and drops the old sessions; its
+log shows one "restarted" line at each start.
+
 ### Multiple servers on one Ethernet segment
 
 More than one tdfsd may share an Ethernet segment (`mcast:` or `IFNAME`).
@@ -345,4 +360,4 @@ over Ethernet (BOOTNE, the same loader built with `-DNE2K`), which sends the
 download exchange in Ethernet frames. CKTVIO (virtio-net, suffix V) uses
 the same frames, each preceded in memory by the 10-byte virtio-net header;
 its slave boots over serial or over virtio-net (BOOTVE, the loader built
-with `-DVIRTIO`).
+with `-DVIRTIO`). CKTW53 (suffix 5) has BOOTW53, built with `-DW5300`.
