@@ -176,10 +176,10 @@ disagree, tell John before you pick one.
 | `src/fs.c` | file functions (C-functions and T-functions), sharing, locks |
 | `src/prt.c` | printing and the spool directory |
 | `src/tdfsd.h` | shared definitions, message offsets |
-| `turbodos/*.A` | TurboDOS driver modules in TASM syntax: `CKTSER` (serial), `CKTNE2` (NE2000), `CKTVIO` (virtio-net), `CONPC`, `NITPC`, `MSTPC`, `ATTACH` (remote console, optional: docs/attach.md) |
-| `turbodos/OSSLAVEx.GEN/.PAR` | TLINK inputs for each system: Q serial, N NE2000, V virtio-net |
+| `turbodos/*.A` | TurboDOS driver modules in TASM syntax: `CKTSER` (serial), `CKTNE2` (NE2000), `CKTVIO` (virtio-net), `CKTW53` (S-100 card with a W5300, over UDP: docs/w5300-agents.md), `CONPC`, `NITPC`, `MSTPC`, `ATTACH` (remote console, optional: docs/attach.md) |
+| `turbodos/OSSLAVEx.GEN/.PAR` | TLINK inputs for each system: Q serial, N NE2000, V virtio-net, 5 W5300; `OSMAST5` is an example with its own disks |
 | `boot/bootser.asm` | NASM boot loader: serial, `-DNE2K` (BOOTNE), `-DVIRTIO` (BOOTVE) |
-| `scripts/` | `sysgen.sh` (build OSSLAVEx.SYS), `build-boot.sh` (boot images), `run-qemu.sh`, `tdattach` (use a machine's console from Linux) |
+| `scripts/` | `sysgen.sh` (build OSSLAVEx.SYS), `build-boot.sh` (boot images), `run-qemu.sh`, `tdattach` (use a machine's console from Linux), `patch-w53.py` and `make-w53-zip.sh` (W5300 card: set addresses, pack the zip for its users) |
 | `tests/` | unit tests (`make test`) and QEMU gates |
 | `build/` | generated systems and images, not in git |
 
@@ -198,9 +198,10 @@ Building the TurboDOS side needs tools that are not in this repository:
   PACKAGE.CMD under the emu2-cpm86 emulator. Set `EMU=/path/to/emu2`.
   TOOLDIR is the output of `build/build-dist.sh` in TurboDOS86: the TurboDOS
   modules assembled from source, and STDSLAVE.PKG. OUTDIR must be an absolute path.
-* `scripts/build-boot.sh build {Q|N|V|E|W}` needs nasm. Q is
+* `scripts/build-boot.sh build {Q|N|V|E|W|5|W53}` needs nasm. Q is
   `tdosboot.img`. N and V are the serial-boot images for those systems. E is
-  BOOTNE and W is BOOTVE.
+  BOOTNE and W is BOOTVE. 5 is the serial boot for the W5300 card and W53 is
+  BOOTW53, over that card.
 
 The QEMU gates need `qemu-system-i386` and the TurboDOS .CMD files:
 
@@ -211,8 +212,14 @@ python3 tests/qemu_gate4.py CMDDIR
 python3 tests/qemu_gate5.py TOOLDIR [--ne2k|--virtio]
 python3 tests/qemu_gate6.py CMDDIR [--ne2k|--eboot|--virtio|--vboot]
 python3 tests/qemu_gate7.py TOOLDIR CMDDIR [--ne2k|--virtio]   # after a change to ATTACH or tdattach
+python3 tests/qemu_gate8.py TOOLDIR CMDDIR     # W5300 card: OSMAST5, a system with its own disk
+python3 tests/test_w53test.py CMDDIR           # W5300 card: the check program W53TEST
 python3 tests/qemu_smoke.py build/tdosboot.img SYSDIR --restart
 ```
+
+Gates 2, 3, 5, 6 and 7 also take `--w53boot`, and 2 and 6 `--w5300`, for the W5300
+card. These, gate 8 and test_w53test.py need the QEMU of `tests/qemu-w5300`, named
+in `QEMU`: docs/w5300-agents.md, "Tests".
 
 The gates print a line per command and end with "phase N gate passed". A
 failure leaves its logs in a temporary directory, which the gate names.
@@ -239,9 +246,9 @@ sysgen.sh, then run gates 2 and 3 on every transport that uses it.
   docs/link-protocol.md and `tests/test_multi.py`. tdfsd keeps one link per
   source MAC (for UDP also per socket address), so every machine needs its
   own MAC.
-* **Keep the three drivers in step.** `CKTSER`, `CKTNE2` and `CKTVIO` share
+* **Keep the four drivers in step.** `CKTSER`, `CKTNE2`, `CKTVIO` and `CKTW53` share
   the same frame logic: FRAMEIN, FDATA, FACK, FHELLO, TIMERS, SNDCTL, PIGGY
-  and SEND. A protocol change goes into all three, and into `src/link.c`.
+  and SEND. A protocol change goes into all four, and into `src/link.c`.
   The Z80 ports `CKTWBW.MAC` (serial) and `CKTW55.MAC` (W5500 Ethernet) in
   the TurboDOS/RomWBW repository have the same logic, so a protocol change
   goes there too. CKTWBW is tested in SIMH (that repository's
