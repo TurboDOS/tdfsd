@@ -1,6 +1,6 @@
 """Gate 7: the console of a slave used from Linux with ATTACH and tdattach.
 
-    python3 tests/qemu_gate7.py TOOLDIR CMDDIR [--ne2k | --virtio]
+    python3 tests/qemu_gate7.py TOOLDIR CMDDIR [--ne2k | --virtio | --w53boot]
 
 TOOLDIR is as for scripts/sysgen.sh, CMDDIR holds DIR.CMD and TYPE.CMD. The
 script builds the slave system with turbodos/ATTACH.A after USRSUP and
@@ -21,11 +21,11 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from qemu_smoke import Console, free_port, slave_qemu_args, transport_conf  # noqa: E402
+from qemu_smoke import ETHER, W5300, Console, free_port, slave_qemu_args, transport_conf, w53_patch  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EPORT = free_port() if ("--ne2k" in sys.argv or "--virtio" in sys.argv) else None
-SFX = ("V" if "--virtio" in sys.argv else "N") if EPORT else "Q"
+EPORT = free_port() if ETHER else None
+SFX = ("5" if W5300 else "V" if "--virtio" in sys.argv else "N") if EPORT else "Q"
 TDATTACH = os.path.join(ROOT, "scripts", "tdattach")
 LINES = 400     # of LONG.TXT
 
@@ -48,6 +48,8 @@ def build_system(tools, tmp, sysdir):
         f.write("\nCONAST = 0,(ATTACH)\n")
     subprocess.check_call([os.path.join(tree, "scripts", "sysgen.sh"), tools, sysdir, SFX],
                           stdout=subprocess.DEVNULL)
+    if W5300:
+        w53_patch(os.path.join(sysdir, "OSSLAVE5.SYS"), EPORT)
 
 
 def main():

@@ -1,0 +1,79 @@
+;
+;	DSKRAM.A - a 64 KB RAM disk at segment 0x9000, so that the test of
+;	OSMAST5 (tests/qemu_gate8.py) has a disk of its own. For tests only.
+;	The memory table must end below it.
+;
+;	DSKDR_	SI = PDR packet: 0 read, 1 write, 2 give the DST, 3 ready
+;
+	MODULE	"DSKRAM"
+;
+RAMSEG	==	0x9000
+;
+	LOC	Data#
+;
+DST:	BYTE	0x83			; fixed disk, blocks of 1 KB
+	WORD	64			; blocks
+	BYTE	1			; directory blocks
+	BYTE	0			; sectors of 128 bytes
+	WORD	32			; per track
+	WORD	16			; tracks
+	WORD	0			; reserved
+READY:	BYTE	0			; 0xFF = formatted
+;
+	LOC	Code#
+;
+DSKDR_::
+	PUSH	SI
+	PUSH	DI
+	PUSH	DS
+	PUSH	ES
+	CLD
+	CMP	READY,=0
+	JNZ	__F
+	MOV	READY,=0xFF
+	MOV	AX,=RAMSEG
+	MOV	ES,AX
+	XOR	DI,DI
+	MOV	CX,=0x8000
+	MOV	AX,=0xE5E5
+	REP STOS WORD
+__F:	MOV	AL,[SI]
+	CMP	AL,=1
+	JBE	__RW
+	CMP	AL,=3
+	JA	__E
+	JZ	__E
+	MOV	AX,&DST
+	MOV	14[SI],AX
+__E:	MOV	AL,=0xFF		; 2, 3: good; 4 (format): error
+	JMPS	__X
+__RW:	MOV	BX,2[SI]		; (track * 32 + sector) * 128
+	MOV	CL,=5
+	SHL	BX,CL
+	ADD	BX,4[SI]
+	MOV	CL,=7
+	SHL	BX,CL
+	MOV	CX,8[SI]
+	MOV	DI,10[SI]
+	MOV	DX,12[SI]
+	TEST	AL,AL
+	JNZ	__W
+	MOV	ES,DX
+	MOV	SI,BX
+	MOV	AX,=RAMSEG
+	MOV	DS,AX
+	JMPS	__M
+__W:	MOV	SI,DI
+	MOV	DI,BX
+	MOV	AX,=RAMSEG
+	MOV	ES,AX
+	MOV	DS,DX
+__M:	REP MOVS BYTE
+	XOR	AL,AL
+__X:	POP	ES
+	POP	DS
+	POP	DI
+	POP	SI
+	RET
+
+	END

@@ -1,6 +1,7 @@
 """Phase 2 gate: run TurboDOS commands in the QEMU slave against tdfsd drives.
 
-    python3 tests/qemu_gate.py CMDDIR [--ne2k | --eboot | --virtio | --vboot]
+    python3 tests/qemu_gate.py CMDDIR [--ne2k | --eboot | --virtio | --vboot |
+                                           --w5300 | --w53boot]
 
 CMDDIR holds the TurboDOS .CMD files (DIR, TYPE, COPY, RENAME, DELETE, SET,
 SHOW ...).  The script builds a scratch A: (the .CMD files, a text file, a
@@ -24,14 +25,14 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from qemu_smoke import Console, free_port, slave_qemu_args, system_file, transport_conf  # noqa: E402
+from qemu_smoke import ETHER, Console, free_port, slave_qemu_args, system_file, transport_conf  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def main():
     cmddir = sys.argv[1]
-    eport = free_port() if ("--ne2k" in sys.argv or "--eboot" in sys.argv or "--virtio" in sys.argv or "--vboot" in sys.argv) else None
+    eport = free_port() if ETHER else None
     tmp = tempfile.mkdtemp(prefix="tdfsd-gate-")
     a, b, sysdir = (os.path.join(tmp, d) for d in ("A", "B", "sys"))
     for d in (a, b, sysdir):

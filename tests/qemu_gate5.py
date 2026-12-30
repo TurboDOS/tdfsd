@@ -1,6 +1,6 @@
 """Gate 5: two slaves call each other with T-function 41 through tdfsd.
 
-    python3 tests/qemu_gate5.py TOOLDIR [--ne2k | --virtio]
+    python3 tests/qemu_gate5.py TOOLDIR [--ne2k | --virtio | --w53boot]
 
 TOOLDIR is as for scripts/sysgen.sh. The script builds the slave system with
 the sample user module turbodos/T41ECHO.A added after USRSUP, boots two
@@ -21,11 +21,11 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from qemu_smoke import Console, free_port, slave_qemu_args, transport_conf  # noqa: E402
+from qemu_smoke import ETHER, W5300, Console, free_port, slave_qemu_args, transport_conf, w53_patch  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EPORT = free_port() if ("--ne2k" in sys.argv or "--virtio" in sys.argv) else None
-SFX = ("V" if "--virtio" in sys.argv else "N") if EPORT else "Q"
+EPORT = free_port() if ETHER else None
+SFX = ("5" if W5300 else "V" if "--virtio" in sys.argv else "N") if EPORT else "Q"
 
 
 def build_system(tools, tmp, sysdir):
@@ -38,6 +38,8 @@ def build_system(tools, tmp, sysdir):
     open(gen, "w").write(s)
     subprocess.check_call([os.path.join(tree, "scripts", "sysgen.sh"), tools, sysdir, SFX],
                           stdout=subprocess.DEVNULL)
+    if W5300:
+        w53_patch(os.path.join(sysdir, "OSSLAVE5.SYS"), EPORT)
 
 
 def main():
@@ -77,7 +79,9 @@ def main():
 
     def nodes():
         log.flush()
-        return re.findall(r"is node 0x([0-9A-F]{4}) \(assigned\)", open(logname).read())
+        # the last one of each link: CKTW53 says HELLO twice at start-up
+        return list(dict(re.findall(r"link (\d+): .* is node 0x([0-9A-F]{4}) \(assigned\)",
+                                    open(logname).read())).values())
 
     try:
         cons = []

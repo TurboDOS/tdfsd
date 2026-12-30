@@ -1,6 +1,7 @@
 """Phase 6 gate: the boot id in the driver's HELLO.
 
-    python3 tests/qemu_gate6.py CMDDIR [--ne2k | --eboot | --virtio | --vboot]
+    python3 tests/qemu_gate6.py CMDDIR [--ne2k | --eboot | --virtio | --vboot |
+                                           --w5300 | --w53boot]
 
 tdfsd tells a restarted slave from one that was only out of reach by the boot
 id, so the id must be a random one of four bytes and must stay the same while
@@ -18,12 +19,11 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from qemu_smoke import Console, ROOT, free_port, slave_qemu_args, system_file, transport_conf  # noqa: E402
+from qemu_smoke import ETHER, Console, ROOT, free_port, slave_qemu_args, system_file, transport_conf  # noqa: E402
 
 
 def main():
-    ether = any(a in sys.argv for a in ("--ne2k", "--eboot", "--virtio", "--vboot"))
-    eport = free_port() if ether else None
+    eport = free_port() if ETHER else None
     tmp = tempfile.mkdtemp(prefix="tdfsd-gate6-")
     a, sysdir = os.path.join(tmp, "A"), os.path.join(tmp, "sys")
     os.makedirs(a)

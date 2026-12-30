@@ -7,10 +7,13 @@ waits for the TurboDOS prompt, types DIR A:, and checks that the request to
 load DIR.CMD reached tdfsd (phase 1 tdfsd answers "not found"). With --restart it also kills and restarts tdfsd and checks
 that TurboDOS notices and carries on.
 """
+import atexit
 import os
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -24,9 +27,39 @@ def free_port():
     return p
 
 
+ETHER = any(a in sys.argv for a in ("--ne2k", "--eboot", "--virtio", "--vboot", "--w5300", "--w53boot"))
 VBOOT = "--vboot" in sys.argv  # virtio-net for the boot as well (BOOTVE)
 EBOOT = "--eboot" in sys.argv or VBOOT
 VIRTIO = "--virtio" in sys.argv or VBOOT
+W53BOOT = "--w53boot" in sys.argv  # the W5300 card for the boot as well (BOOTW53)
+W5300 = "--w5300" in sys.argv or W53BOOT
+QEMU = os.environ.get("QEMU", "qemu-system-i386")  # --w5300 needs the one of tests/qemu-w5300
+W53PROPS = os.environ.get("W53PROPS", "")  # faults for the card model, as ",loss=50"
+if W53BOOT:
+    EBOOT = True
+
+
+def w53_file(name, eport, index=0):
+    """A copy of build/NAME for slave INDEX that finds tdfsd at 127.0.0.1:EPORT."""
+    tmp = tempfile.mkdtemp(prefix="tdfsd-w53-")
+    atexit.register(shutil.rmtree, tmp, True)
+    return w53_patch(shutil.copy(os.path.join(ROOT, "build", name), tmp), eport, index)
+
+
+def w53_patch(path, eport, index=0):
+    subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "patch-w53.py"), path,
+                    "server=127.0.0.1", "sport=%d" % eport, "port=%d" % free_udp_port(),
+                    "ip=192.168.0.%d" % (53 + index), "mac=02:00:54:44:53:%02X" % (index + 1)],
+                   check=True, stdout=subprocess.DEVNULL)
+    return path
+
+
+def free_udp_port():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
 
 
 def slave_qemu_args(cport, lport, eport=None, index=0, snapshot=True):
@@ -36,19 +69,25 @@ def slave_qemu_args(cport, lport, eport=None, index=0, snapshot=True):
     "ether = udp:127.0.0.1:EPORT" (QEMU -netdev dgram). INDEX makes the
     MAC address unique when several slaves run.  With --eboot on the
     command line the slave also boots over the NE2000 (BOOTNE) and has no
-    serial link at all; --vboot does the same over virtio-net (BOOTVE)."""
+    serial link at all; --vboot does the same over virtio-net (BOOTVE).
+    --w5300 and --w53boot (BOOTW53) use the S-100 Ethernet card, of which
+    tests/qemu-w5300 adds a model to QEMU."""
     eboot = EBOOT and eport
     virtio = VIRTIO and eport
     img = os.path.join(ROOT, "build", "tdosbootW.img" if virtio and eboot else "tdosbootV.img" if virtio else "tdosbootE.img" if eboot else
                        "tdosbootN.img" if eport else "tdosboot.img")
-    args = ["qemu-system-i386", "-machine", "pc" if virtio else "isapc", "-cpu", "486", "-m", "4", "-display", "none",
+    if W5300 and eport:
+        img = w53_file("tdosbootW53.img", eport, index) if eboot else os.path.join(ROOT, "build", "tdosboot5.img")
+    args = [QEMU, "-machine", "pc" if virtio else "isapc", "-cpu", "486", "-m", "4", "-display", "none",
             "-drive", "file=%s,format=raw,if=floppy%s" % (img, ",snapshot=on" if snapshot else ""),
             "-boot", "a", "-monitor", "none",
             "-serial", "tcp:127.0.0.1:%d,server=on,wait=off" % cport]
     if not eboot:
         args += ["-chardev", "socket,id=tdfs,host=127.0.0.1,port=%d,reconnect=1,nodelay=on" % lport,
                  "-serial", "chardev:tdfs"]
-    if eport:
+    if eport and W5300:
+        args += ["-nic", "none", "-device", "w5300_isa,iobase=0x300" + W53PROPS]
+    elif eport:
         args += ["-netdev", "dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=%d,"
                  "remote.type=inet,remote.host=127.0.0.1,remote.port=%d" % (free_port(), eport),
                  "-device", ("virtio-net-pci,netdev=n0,disable-modern=on,mac=52:54:00:00:02:%02x" if virtio else
@@ -60,10 +99,12 @@ def transport_conf(eport):
     """tdfsd config lines for the transport chosen by slave_qemu_args."""
     if not eport:
         return ""
-    return "suffix = %s\nether = udp:127.0.0.1:%d\n" % ("V" if VIRTIO else "N", eport)
+    return "suffix = %s\nether = udp:127.0.0.1:%d\n" % ("5" if W5300 else "V" if VIRTIO else "N", eport)
 
 
 def system_file(eport):
+    if W5300 and eport:
+        return w53_file("OSSLAVE5.SYS", eport)
     return os.path.join(ROOT, "build", ("OSSLAVEV.SYS" if VIRTIO else "OSSLAVEN.SYS") if eport else "OSSLAVEQ.SYS")
 
 
