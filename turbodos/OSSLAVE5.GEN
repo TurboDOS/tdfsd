@@ -1,0 +1,10 @@
+; OSSLAVE5.GEN - diskless TurboDOS slave (W5300 card) for a QEMU PC, served by tdfsd
+STDSLAVE	; standard slave package
+CPMSUP		; CP/M support functions
+CKTW53		; CKTDRA: S-100 Ethernet card (WIZnet W5300) to tdfsd, over UDP
+CONPC		; CONDRA: console on COM1
+NITPC		; HDWNIT, 50 Hz clock tick
+MSTPC		; memory table (640K) and sign-on message
+NETSVC		; serve requests from other machines (T-function 41 and more)
+USRSUP		; T-function 41 dispatcher: user modules USRFCA-USRFCH
+PATCH		; patch space

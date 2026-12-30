@@ -1,0 +1,17 @@
+; OSMAST5.GEN - example: a TurboDOS system with its own disks and console that
+; also reaches tdfsd over the S-100 Ethernet card (W5300). See docs/w5300.md.
+; CONPC, NITPC and MSTPC are the PC modules this example is tested with. On
+; another board put your own console, clock, memory and disk modules there.
+STDMASTR	; standard master package
+NETREQ		; network requester: the drives and printers of tdfsd
+NETLOD		; loads programs from the drives of tdfsd
+MSGFMT		; message formats (NETREQ needs them in a master)
+CPMSUP		; CP/M support functions
+CKTW53		; CKTDRA: S-100 Ethernet card (WIZnet W5300) to tdfsd, over UDP
+CONPC		; CONDRA: console        -> your console driver
+;DSKXXX		; DSKDRA: disks          -> your disk driver
+NITPC		; HDWNIT, clock          -> yours; it must call CKTINA#
+MSTPC		; memory table           -> yours
+NETFWD		; forwarding
+USRSUP		; T-function 41 dispatcher
+PATCH		; patch space

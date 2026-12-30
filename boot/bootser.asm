@@ -18,6 +18,15 @@
 ;   SUFFIX  download suffix character (default 'Q')
 ;   COMBASE I/O base of the link UART (default 0x2F8 = COM2)
 ;   NEBASE  I/O base of the NE2000 (NE2K build, default 0x300)
+;           (W5300 build: the card, and see below)
+;
+; With -DW5300 it downloads over the S-100 Ethernet card with a WIZnet W5300
+; (docs/w5300.md), in the same frames inside UDP datagrams to tdfsd. That is
+; BOOTW53 (tdosbootW53.img), which loads OSSLAVE5.SYS. The addresses are patch
+; points, all at fixed offsets of the 2 KB image: 2012 MAC (6 bytes), 2018 IP,
+; 2022 mask, 2026 gateway (4 each), 2030 own UDP port (word), 2032 IP and
+; 2036 UDP port of tdfsd, 2038 I/O base of the card; scripts/patch-w53.py sets
+; them. CKTW53 takes the addresses over from the chip (W5TAKE).
 ;
 ; With -DVIRTIO it downloads over a legacy virtio-net PCI device (QEMU
 ; -machine pc, virtio-net-pci,disable-modern=on) found with the PCI BIOS, in
@@ -61,6 +70,9 @@ TXB     equ 0x0F00              ; transmit buffer (in RUNSEG, after the code)
 EFB     equ 0x1200              ; Ethernet frame buffer (NE2K, VIRTIO, UNDI)
 
 %ifdef NE2K
+%define ETHER
+%endif
+%ifdef W5300
 %define ETHER
 %endif
 %ifdef UNDI
@@ -145,6 +157,8 @@ moved:
         call uart_init
 %ifdef NE2K
         call ne_init
+%elifdef W5300
+        call w5_init
 %elifdef VIRTIO
         call vio_init
 %else
@@ -669,6 +683,277 @@ recv_frame:                     ; -> RXB, CX = length (type, seq, payload); CF=1
         cmp ax, cx
         ja .get
         cmp word [EFB + 14], 200 - 2
+        ja .get
+        call for_me             ; only frames sent to our own address
+        jne .get
+        mov si, EFB + 6         ; learn tdfsd's address
+        mov di, peermac
+        movsw
+        movsw
+        movsw
+        mov cx, [EFB + 14]
+        add cx, 2               ; type, seq, payload
+        mov si, EFB + 16
+        mov di, RXB
+        push cx
+        rep movsb
+        pop cx
+        clc
+        ret
+
+%elifdef W5300
+; ---- WIZnet W5300, polled, 8-bit indirect access --------------------------------
+
+W5MRL   equ 0x01                ; indirect mode; high byte 0x3C: data hold on
+W5AR    equ 2                   ; register address; +4 is the data
+W5PKT   equ 18 + 200            ; bytes kept of a datagram
+
+w5_ar:                          ; select register BX -> DX = data port
+        push ax
+        mov dx, [W5BASE]
+        add dx, W5AR
+        mov al, bh
+        out dx, al
+        inc dx
+        mov al, bl
+        out dx, al
+        inc dx
+        pop ax
+        ret
+
+w5_out:                         ; register BX := AX
+        call w5_ar
+        xchg al, ah
+        out dx, al
+        inc dx
+        xchg al, ah
+        out dx, al
+        ret
+
+w5_in:                          ; AX := register BX
+        call w5_ar
+        in al, dx
+        mov ah, al
+        inc dx
+        in al, dx
+        ret
+
+w5_put:                         ; CX words at SI to the registers from BX on
+        lodsw
+        xchg al, ah
+        call w5_out
+        inc bx
+        inc bx
+        loop w5_put
+        ret
+
+w5_cmd:                         ; socket 0 command AX
+        mov bx, 0x202
+        call w5_out
+.w:     call w5_in
+        test al, al
+        jnz .w
+        ret
+
+w5_open:                        ; (re)open socket 0 as UDP, FIFOs empty
+        mov ax, 0x10
+        call w5_cmd
+        mov bx, 0x204           ; Sn_IMR: Sn_IR shows what is enabled here
+        mov ax, 0x1F
+        call w5_out
+        mov bx, 0x206
+        call w5_out
+        mov bx, 0x200
+        mov ax, 2
+        call w5_out
+        mov bx, 0x20A
+        mov ax, [W5PORT]
+        call w5_out
+        mov ax, 1
+        jmp w5_cmd
+
+w5_mode:                        ; indirect mode, then ZF=1 if the chip answers
+        mov dx, [W5BASE]
+        mov al, 0x3C
+        out dx, al
+        inc dx
+        mov al, W5MRL
+        out dx, al
+        mov bx, 0xFE
+        call w5_in
+        cmp ax, 0x5300
+        ret
+
+w5_init:
+        call ticks
+        mov di, ax
+.id:    call w5_mode            ; after power-up the chip takes a moment
+        je .ok
+        call ticks
+        sub ax, di
+        cmp ax, 18
+        jb .id
+        mov si, msg_nocard
+        call puts
+        jmp $
+.ok:    mov al, 0x80            ; reset
+        mov dx, [W5BASE]
+        inc dx
+        out dx, al
+.r:     in al, dx
+        test al, 0x80
+        jnz .r
+.m:     call w5_mode
+        jne .m
+        mov bx, 4               ; IMR: /INT idle
+        xor ax, ax
+        call w5_out
+        mov bx, 0x08            ; our MAC address
+        mov si, mymac
+        mov cx, 3
+        call w5_put
+        mov bx, 0x18            ; IP address
+        mov si, W5IP
+        mov cl, 2
+        call w5_put
+        mov bx, 0x14            ; mask
+        mov cl, 2
+        call w5_put
+        mov bx, 0x10            ; gateway
+        mov cl, 2
+        call w5_put
+        jmp w5_open
+
+send_frame:                     ; TXB (type, seq, payload), CX = its length
+        cmp byte [txpend], 0
+        je .go
+        push cx
+        call ticks
+        mov di, ax
+.w:     mov bx, 0x206           ; the last SEND: SEND_OK or TIMEOUT (no ARP
+        call w5_in              ; answer)
+        test al, 0x18
+        jnz .ir
+        call ticks
+        sub ax, di
+        cmp ax, 90
+        jb .w
+.ir:    push ax
+        mov ax, 0x18            ; clear them
+        call w5_out
+        pop ax
+        test al, 0x10
+        jnz .ok
+        call w5_open            ; drop what was not sent
+.ok:    pop cx
+.go:    mov di, EFB
+        mov si, peermac
+        movsw
+        movsw
+        movsw
+        mov si, mymac
+        movsw
+        movsw
+        movsw
+        mov ax, 0xB588          ; EtherType 0x88B5
+        stosw
+        mov ax, cx
+        sub ax, 2
+        stosw                   ; payload length
+        mov si, TXB
+        rep movsb
+        mov cx, di
+        sub cx, EFB
+        cmp cx, 60
+        jae .l
+        mov cx, 60
+.l:     push cx
+        mov bx, 0x212           ; to tdfsd
+        mov ax, [PEERPT]
+        call w5_out
+        mov bx, 0x214
+        mov si, PEERIP
+        mov cx, 2
+        call w5_put
+        pop cx
+        push cx
+        inc cx
+        shr cx, 1
+        mov si, EFB
+        mov bx, 0x22E           ; transmit FIFO
+        call w5_ar
+.o:     lodsb
+        out dx, al
+        inc dx
+        lodsb
+        out dx, al
+        dec dx
+        loop .o
+        mov bx, 0x220
+        xor ax, ax
+        call w5_out
+        pop ax
+        mov bx, 0x222
+        call w5_out
+        mov byte [txpend], 1
+        mov ax, 0x20            ; SEND
+        jmp w5_cmd
+
+w5_rd:                          ; CX words of the receive FIFO to DI
+        mov bx, 0x230
+        call w5_ar
+.r:     in al, dx
+        stosb
+        inc dx
+        in al, dx
+        stosb
+        dec dx
+        loop .r
+        ret
+
+recv_frame:                     ; -> RXB, CX = length (type, seq, payload); CF=1 timeout
+.get:   call ticks
+        sub ax, [deadline]
+        cmp ax, 18              ; about one second
+        jb .poll
+        call ticks
+        mov [deadline], ax
+        stc
+        ret
+.bad:   call w5_open            ; out of step: empty the FIFO
+        jmp .get
+.poll:  mov bx, 0x22A           ; bytes received
+        call w5_in
+        test ax, ax
+        jz .get
+        mov di, rxhdr           ; IP address, port, length
+        mov cx, 4
+        call w5_rd
+        mov cx, [rxhdr + 6]
+        xchg cl, ch
+        cmp cx, W5PKT           ; tdfsd sends nothing longer
+        ja .bad
+        cmp cx, 18
+        jb .bad
+        push cx
+        inc cx
+        shr cx, 1
+        mov di, EFB
+        call w5_rd
+        mov ax, 0x40            ; RECV: done with it
+        call w5_cmd
+        pop cx
+        mov si, rxhdr           ; from tdfsd?
+        mov di, PEERIP
+        cmpsw
+        jne .get
+        cmpsw
+        jne .get
+        cmp word [EFB + 12], 0xB588
+        jne .get
+        mov ax, [EFB + 14]
+        add ax, 18
+        cmp ax, cx
         ja .get
         call for_me             ; only frames sent to our own address
         jne .get
@@ -1437,6 +1722,9 @@ req_template:
 
 %ifdef NE2K
 msg_hello: db 13, 10, "TurboDOS Ethernet boot", 0
+%elifdef W5300
+msg_hello: db 13, 10, "TurboDOS W5300 boot", 0
+msg_nocard: db 13, 10, "No W5300 card", 0
 %elifdef VIRTIO
 msg_hello: db 13, 10, "TurboDOS virtio boot", 0
 %elifdef UNDI
@@ -1451,12 +1739,18 @@ msg_go:    db 13, 10, 0
 msg_fail:  db " no system", 13, 10, 0
 
 %ifdef ETHER
+%ifndef W5300                   ; (there it is a patch point)
 mymac:    times 6 db 0
+%endif
 peermac:  times 6 db 0xFF
 %endif
 %ifdef NE2K
 nxtpkt:   db NE_RXST + 1
 rxhdr:    times 4 db 0
+%endif
+%ifdef W5300
+rxhdr:    times 8 db 0
+txpend:   db 0                  ; 1 = a SEND to wait for
 %endif
 %ifdef VIRTIO
 vbase:    dw 0
@@ -1487,9 +1781,21 @@ lastrx:   db 0xFF
 loadseg:  dw 0
 deadline: dw 0
 
+%ifdef W5300
+        times 2012 - ($ - $$) db 0
+mymac:   db 0x02, 0, 0x54, 0x44, 0x53, 0x01
+W5IP:    db 192, 168, 0, 53
+W5MASK:  db 255, 255, 255, 0
+W5GW:    db 192, 168, 0, 1
+W5PORT:  dw 7012
+PEERIP:  db 192, 168, 0, 22
+PEERPT:  dw 7011
+%endif
         times 2038 - ($ - $$) db 0
 %ifdef NE2K
 NEBASE:  dw 0x300
+%elifdef W5300
+W5BASE:  dw 0x300
 %else
          dw 0
 %endif
