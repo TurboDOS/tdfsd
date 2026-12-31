@@ -237,8 +237,8 @@ void node_release(struct link *lk)
     uint16_t node = lk->node;
     lk->node = 0;
     logmsg(1, "link %d: node 0x%04X released", lk->id, node);
-    struct link *all[64];
-    int n = link_list(all, 64);
+    struct link *all[MAXLINKS];
+    int n = link_list(all, MAXLINKS);
     for (int i = 0; i < n; i++)
         if (all[i] != lk && !all[i]->is_uplink && all[i]->node)
             link_send_unreach(all[i], node);

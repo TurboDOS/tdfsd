@@ -34,8 +34,6 @@ struct config cfg;
 int verbose;
 FILE *tracef;
 
-#define MAXLINKS 16
-
 static struct link *links[MAXLINKS];
 static int link_tty[MAXLINKS];          /* index+1 into cfg.tty, 0 = TCP */
 static int tty_link[8];                 /* link slot+1 for each tty, 0 = closed */

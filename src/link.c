@@ -35,8 +35,8 @@ uint32_t link_boot_id(void)
 
 int link_is_own_boot(uint32_t bid)
 {
-    struct link *all[64];
-    int n = link_list(all, 64);
+    struct link *all[MAXLINKS];
+    int n = link_list(all, MAXLINKS);
     for (int i = 0; i < n; i++)
         if (all[i]->boot_id == bid)
             return 1;
@@ -482,8 +482,8 @@ static void frame_in(struct link *lk, uint64_t now)
         logmsg(1, "link %d: node 0x%04X unreachable", lk->id, lost);
         fs_node_reset(lk, lost);
         if (lk->is_uplink) {
-            struct link *all[64];
-            int cnt = link_list(all, 64);
+            struct link *all[MAXLINKS];
+            int cnt = link_list(all, MAXLINKS);
             for (int i = 0; i < cnt; i++)
                 if (!all[i]->is_uplink && all[i]->node)
                     link_send_unreach(all[i], lost);

@@ -189,6 +189,15 @@ class EtherTest(unittest.TestCase):
         p.send(ACK, seq)
         self.assertIsNone(p.recv(0.7))
 
+    def test_forty_machines(self):
+        """There were places for 16 machines, and the next one got no answer."""
+        ps = [self.make_peer(bytes.fromhex("0200000002%02x" % i), 0x5000 + i) for i in range(40)]
+        for p in ps:
+            p.hello()
+        for p in ps:
+            r = p.request(open_msg("HELLO.TXT"))
+            self.assertEqual(r[11], 0)
+
     def test_two_machines_are_two_links(self):
         p1 = self.make_peer(bytes.fromhex("525400000103"), 1)
         p2 = self.make_peer(bytes.fromhex("525400000104"), 2)
