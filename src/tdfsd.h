@@ -256,6 +256,7 @@ void logmsg(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)
 void trace_frame(struct link *lk, int dir, const uint8_t *f, int n);
 struct link *link_by_node(uint16_t node);
 struct link *link_uplink(void);
+#define MAXLINKS 64 /* machines connected at the same time, over all transports */
 int link_list(struct link **out, int max);
 void ether_uplink_reset(struct link *lk);
 
