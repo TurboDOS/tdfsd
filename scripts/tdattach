@@ -241,17 +241,19 @@ class Session:
             rec = b"FROM" + struct.pack("<HB9xB", self.link.node, self.number, n) + text
         else:
             ch, n, rec = typed[0] if typed else NOCHAR, min(1, len(typed)), None
+        began = time.monotonic()        # a stop can also come before the answer
         al, r = self.call(1, ch, rec)
         if al == GONE and time.monotonic() - self.last > 2 and self.attach(self.number)[0] == ATTACHED:
             # The machine gave up on us while we were stopped (^Z, a
             # computer asleep), and nobody else came: go on.
+            began = time.monotonic()
             al, r = self.call(1, ch, rec)
         if al == GONE:
             self.on = False
             if r[:4] == b"END\0":       # ATTACHD says so, after the last output
                 raise Ended
             raise Failure("the machine ended the session (it restarted, or somebody else took the console)")
-        self.last = time.monotonic()
+        self.last = began
         out = r[1:1 + min(r[0], 127)]
         if self.skip and out:
             self.skip = False
