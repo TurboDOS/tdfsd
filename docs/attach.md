@@ -101,13 +101,30 @@ place of ATTACH and has version 3 of the calls.
   `--as` takes any: log off when you are done.
 * There is no local console, so Ctrl-] `l` does nothing.
 
+## TurboDOS-Zig
+
+There the program `ATTACHD` is the module, a service that is off until the services file
+starts it (`docs/TURBODOS_ZIG_ATTACH.md` in TurboDOS/TurboDOS-Zig). It has sessions too, and
+differs from `TDATT` in this:
+
+* Each `tdattach` gets a new session, which begins with LOGON. When you have logged on, it
+  offers you the sessions of that user id that go on. `-n N` goes to session N at once, and
+  `--new` asks nothing. `--as` and `-f` have no effect.
+* For a user with a password, `-c` needs a prompt that matches the questions as well:
+  `-p '[0-9]+[A-P]}|: ' -c ann -c secret -c DIR`.
+* `--status` tells no names.
+* When the session ends (LOGOFF) or its user leaves it with Ctrl-S `D`, tdattach ends with
+  status 0. With `-c` it does so only when the last command was `LOGOFF`: after any other the
+  prompt was to come back.
+
 ## Who may attach
 
-Nobody is asked for a password. Whoever can open tdfsd's TCP port or runs a
-program on a machine of the network can attach to every machine that has
-ATTACH, and is then logged on as whoever is logged on there. Sessions of their own can start
-with LOGON, which asks for a password (`TDATT` does). Keep `listen` on
-`127.0.0.1` (the default) or behind a firewall. The local console does not
+Nobody is asked for a password, except on TurboDOS-Zig, where every session begins with
+LOGON. Whoever can open tdfsd's TCP port or runs a program on a machine of the network can
+attach to every machine that has ATTACH, and is then logged on as whoever is logged on
+there. Sessions of their own can start with LOGON, which asks for a password (`TDATT` does).
+Nothing is encrypted. Keep `listen` on `127.0.0.1` (the default) or behind a firewall. The
+local console does not
 show that somebody is attached, but everything they do appears on it unless
 they lock it.
 
@@ -131,5 +148,7 @@ they lock it.
 
 The header of `turbodos/ATTACH.A` describes the T-functions, that of `EZATT.MAC`
 version 3.
+When a session of TurboDOS-Zig has ended, function 1 answers FF with `END` and a zero in the
+record, after the last output. The other modules leave the record as it was.
 `tests/test_attach.py` tests tdattach against a simulated machine, and
 `tests/qemu_gate7.py` tests both in QEMU.

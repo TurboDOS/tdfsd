@@ -3,7 +3,7 @@
 
 The machine needs the module ATTACH (turbodos/ATTACH.A, or the one of 1985)
 or, with several sessions, EZATT (TurboDOS_Z80), and a link to tdfsd. tdattach joins tdfsd as one more machine and calls
-ATTACH with T-function 41. See docs/attach.md.
+ATTACH with T-function 41. On TurboDOS-Zig the program ATTACHD answers. See docs/attach.md.
 """
 import argparse
 import getpass
@@ -33,6 +33,10 @@ stopped = []                # signals that ask us to end
 
 class Failure(Exception):
     pass
+
+
+class Ended(Exception):
+    """The session has ended, or its user has left it: nothing is wrong."""
 
 
 def crc16(data):
@@ -237,15 +241,20 @@ class Session:
             rec = b"FROM" + struct.pack("<HB9xB", self.link.node, self.number, n) + text
         else:
             ch, n, rec = typed[0] if typed else NOCHAR, min(1, len(typed)), None
+        began = time.monotonic()        # a stop can also come before the answer
         al, r = self.call(1, ch, rec)
-        if al == GONE and time.monotonic() - self.last > 2 and self.attach(self.number)[0] == ATTACHED:
+        over = al == GONE and r[:4] == b"END\0"     # ATTACHD says so, after the last output
+        if al == GONE and not over and time.monotonic() - self.last > 2 and self.attach(self.number)[0] == ATTACHED:
             # The machine gave up on us while we were stopped (^Z, a
             # computer asleep), and nobody else came: go on.
+            began = time.monotonic()
             al, r = self.call(1, ch, rec)
         if al == GONE:
             self.on = False
+            if over:
+                raise Ended
             raise Failure("the machine ended the session (it restarted, or somebody else took the console)")
-        self.last = time.monotonic()
+        self.last = began
         out = r[1:1 + min(r[0], 127)]
         if self.skip and out:
             self.skip = False
@@ -267,8 +276,8 @@ class Session:
         self.on = False
         self.call(0)
         al, r = self.call(5, self.number)
-        if al == WAITS:
-            print("Session %d goes on. tdattach %04X takes you back to it." % (self.number, self.node))
+        if al == WAITS:                 # on TurboDOS-Zig it can have another number by now
+            print("Session %d goes on. tdattach %04X takes you back to it." % (Info(r).session, self.node))
 
     def end(self):
         """Detach, and let the machine forget us (T-function 0)."""
@@ -408,7 +417,7 @@ def interactive(ses, args):
 def run_commands(ses, args):
     """Type each command and show the output up to the next prompt."""
     prompt = re.compile(args.prompt.encode("latin-1") + rb"\Z")
-    for cmd in args.command:
+    for i, cmd in enumerate(args.command):
         end = time.monotonic() + args.timeout
         ses.active = time.monotonic()
         try:
@@ -417,7 +426,12 @@ def run_commands(ses, args):
             raise Failure("only 8-bit characters can be typed: %r" % cmd)
         got, quiet = bytearray(), None
         while True:
-            taken, out = ses.type(typed)
+            try:
+                taken, out = ses.type(typed)
+            except Ended:
+                if i + 1 < len(args.command) or typed or cmd.strip().upper() != "LOGOFF":
+                    raise Failure("the session ended after %r" % cmd)
+                raise
             if taken:
                 del typed[:taken]
                 if not typed:
@@ -512,6 +526,8 @@ def main():
         else:
             interactive(ses, args)
             ses.leave()
+    except Ended:
+        pass
     except Failure as e:
         print("tdattach: %s" % e, file=sys.stderr)
         status = 1
