@@ -243,14 +243,15 @@ class Session:
             ch, n, rec = typed[0] if typed else NOCHAR, min(1, len(typed)), None
         began = time.monotonic()        # a stop can also come before the answer
         al, r = self.call(1, ch, rec)
-        if al == GONE and time.monotonic() - self.last > 2 and self.attach(self.number)[0] == ATTACHED:
+        over = al == GONE and r[:4] == b"END\0"     # ATTACHD says so, after the last output
+        if al == GONE and not over and time.monotonic() - self.last > 2 and self.attach(self.number)[0] == ATTACHED:
             # The machine gave up on us while we were stopped (^Z, a
             # computer asleep), and nobody else came: go on.
             began = time.monotonic()
             al, r = self.call(1, ch, rec)
         if al == GONE:
             self.on = False
-            if r[:4] == b"END\0":       # ATTACHD says so, after the last output
+            if over:
                 raise Ended
             raise Failure("the machine ended the session (it restarted, or somebody else took the console)")
         self.last = began
@@ -428,7 +429,7 @@ def run_commands(ses, args):
             try:
                 taken, out = ses.type(typed)
             except Ended:
-                if i + 1 < len(args.command) or typed:
+                if i + 1 < len(args.command) or typed or cmd.strip().upper() != "LOGOFF":
                     raise Failure("the session ended after %r" % cmd)
                 raise
             if taken:

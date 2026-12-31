@@ -114,7 +114,8 @@ differs from `TDATT` in this:
   `-p '[0-9]+[A-P]}|: ' -c ann -c secret -c DIR`.
 * `--status` tells no names.
 * When the session ends (LOGOFF) or its user leaves it with Ctrl-S `D`, tdattach ends with
-  status 0.
+  status 0. With `-c` it does so only when the last command was `LOGOFF`: after any other the
+  prompt was to come back.
 
 ## Who may attach
 

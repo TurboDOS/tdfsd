@@ -148,7 +148,7 @@ class Sessions(Slave):
             self.refuse, al = self.refuse - 1, 1
         else:
             self.typed += text
-            if b"LOGOFF\r" in self.typed:    # as ATTACHD of TurboDOS-Zig
+            if b"LOGOFF\r" in self.typed or b"KICK\r" in self.typed:    # as ATTACHD of TurboDOS-Zig
                 self.over = True
             x["out"] += text.replace(b"\r", b"\r\n0A}")
         k = min(127, len(x["out"]))
@@ -235,6 +235,10 @@ class AttachTests(unittest.TestCase):
         r = self.tool(s.m.assigned, "-p", "never", "-c", "LOGOFF", "-c", "DIR")
         self.assertEqual(r.returncode, 1)
         self.assertIn(b"the session ended after 'LOGOFF'", r.stderr)
+        s.typed = b""
+        r = self.tool(s.m.assigned, "-p", "never", "-c", "KICK")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(b"the session ended after 'KICK'", r.stderr)
 
     def test_one_session(self):
         s = self.slave()
