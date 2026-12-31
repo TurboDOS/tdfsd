@@ -112,6 +112,7 @@ class Sessions(Slave):
             return self.s[bh]["state"] if bh in self.s else 0xFF
         if fn == 0 and bh == 0xFF:
             back = 0
+            self.over = False
             if n == 0:
                 left = [k for k, x in self.s.items() if x["state"] == 2 and x["name"] == name and not how & 1]
                 n = (left + [k for k, x in self.s.items() if x["state"] == 0] + [0])[0]
@@ -133,6 +134,9 @@ class Sessions(Slave):
             self.s[n]["lost"] = 0
             return 0xFB
         x = self.s.get(n)
+        if fn == 1 and self.over and not x["out"]:
+            rec[:] = b"END".ljust(128, b"\0")
+            return 0xFF
         if not x or x["state"] != 1 or x["node"] != node:
             return 0xFE if fn == 0 else 0xFF
         if fn == 0:
@@ -144,6 +148,8 @@ class Sessions(Slave):
             self.refuse, al = self.refuse - 1, 1
         else:
             self.typed += text
+            if b"LOGOFF\r" in self.typed:    # as ATTACHD of TurboDOS-Zig
+                self.over = True
             x["out"] += text.replace(b"\r", b"\r\n0A}")
         k = min(127, len(x["out"]))
         rec[0:1 + k] = bytes([k]) + x["out"][:k]
@@ -216,6 +222,19 @@ class AttachTests(unittest.TestCase):
             x.update(state=1, node=0x0199)
         self.assertIn(b"session 2 is in use by mary at 0199", ask("-n", "2", "-c", "").stderr)
         self.assertIn(b"no session is free", ask("-c", "").stderr)
+
+    def test_end(self):
+        """A session that ends is no error, if nothing else was to be typed."""
+        s = Sessions(self.srv.port)
+        s.start()
+        self.addCleanup(s.stop)
+        r = self.tool(s.m.assigned, "-p", "never", "-c", "LOGOFF")
+        self.assertEqual((r.returncode, r.stderr), (0, b""))
+        self.assertIn(b"LOGOFF\r\n", r.stdout)
+        s.typed = b""
+        r = self.tool(s.m.assigned, "-p", "never", "-c", "LOGOFF", "-c", "DIR")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(b"the session ended after 'LOGOFF'", r.stderr)
 
     def test_one_session(self):
         s = self.slave()
