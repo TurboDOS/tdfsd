@@ -93,6 +93,11 @@ with Ethernet boot) are done.
   free space from `statvfs`. T-function 19 can't say more than 128 MB with 2K
   blocks. Function 2 of FATDIR with DH = 1 returns the real free space and size
   in K (at most 4 TB), and `DIR` shows it. An older `DIR` shows 131,068K.
+* The current directory of each drive (FATDIR function 0) belongs to the machine:
+  all its processes share it. With DH = 1 it is only for the process that asks, and
+  the reply has DH = 2. TurboDOS-Zig uses this, so that each session has its own.
+  It goes with a restart of tdfsd or of the machine, and not with the end of a
+  program.
 * Open files are tracked by a token tdfsd stores in the FCB allocation map.
   After a tdfsd restart an old token reopens the file by name, once: a
   client that keeps sending the old token gets the same handle.

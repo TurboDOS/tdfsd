@@ -963,6 +963,36 @@ class FsTest(unittest.TestCase):
             self.assertEqual(self.fatdir(1), (0, b"\\" + d.replace(b"/", b"\\")), d)
         self.assertEqual(self.fatdir(0, b"/")[0], 0)
 
+    def test_directory_of_one_process(self):
+        """FATDIR function 0 with DH = 1: the directory is only for this process"""
+        for d in ("OWN1", "OWN2", "ALL"):
+            os.makedirs(os.path.join(self.a, d))
+            with open(os.path.join(self.a, d, f"IN{d}.TXT"), "wb") as f:
+                f.write(b"x" * 128)
+
+        def on(opr, sub, path=b"", dh=0):
+            body = bytearray([0, 41, 0x10, 0, dh, 1 + sub, 0, 0x20]) + path.ljust(128, b"\0")
+            r = self.p.request(P.message(fcd=0x50, body=body, opr=opr))
+            return r[M_AL], r[0x0F], bytes(r[0x13:]).split(b"\0")[0]
+        self.assertEqual(on(1, 0, b"/ALL")[:2], (0, 0))
+        self.assertEqual(on(7, 1)[2], b"\\ALL")               # all share one, as ever
+        self.assertEqual(on(7, 0, b"/OWN1", 1)[:2], (0, 2))
+        self.assertEqual(on(8, 0, b"/OWN2", 1)[:2], (0, 2))
+        self.assertEqual(on(7, 0, b"/NOSUCH", 1)[0], 0xFF)
+        dirs = lambda: [on(p, 1)[2] for p in (1, 7, 8, 9)]
+        self.assertEqual(dirs(), [b"\\ALL", b"\\OWN1", b"\\OWN2", b"\\ALL"])
+        for opr, name in ((1, "INALL"), (7, "INOWN1"), (8, "INOWN2")):      # files too
+            for other in ("INALL", "INOWN1", "INOWN2"):
+                al, f, _ = self.call(15, fcb(other + ".TXT"), opr=opr)
+                self.assertEqual(al == 0, other == name, (opr, other))
+                if al == 0:
+                    self.call(16, f, opr=opr)
+        self.p.request(P.message(fcd=0, body=bytes([0, 0, 0, 0, 0, 0, 0, 0x20]), opr=7))   # T0
+        self.assertEqual(on(1, 0, b"/")[0], 0)
+        self.assertEqual(dirs(), [b"\\", b"\\OWN1", b"\\OWN2", b"\\"])
+        for opr in (7, 8):
+            self.assertEqual(on(opr, 0, b"/", 1)[0], 0)
+
     def test_free_space_over_128_mb(self):
         """FATDIR function 2 with DH = 1: free space and size in K"""
         def probe(drive, dh):

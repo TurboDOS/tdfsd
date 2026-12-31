@@ -122,32 +122,43 @@ struct session {
 static struct session *sessions;
 
 /* Per-(link, originator_node) current working directory per drive.
- * Persists across T0 process exits; cleared on link/node reset. */
+ * Persists across T0 process exits; cleared on link/node reset.
+ * A process (OPR) that asks for it, FATDIR 0 with DH = 1, gets directories of
+ * its own on the drives in `own`. All others share those of the node. */
+#define CWD_SHARED (-1)
 struct cwd_node {
     struct cwd_node *next;
     int link;
     uint16_t oid;
+    int opr;      /* or CWD_SHARED */
+    uint16_t own; /* drives, one bit each */
     char rel[16][256]; /* "" = drive root, else e.g. "JRL" or "JRL/SUB" */
 };
 
 static struct cwd_node *cwds;
 
-static const char *cwd_get(int link, uint16_t oid, int drv)
+static const char *cwd_get(int link, uint16_t oid, int opr, int drv)
 {
+    const char *shared = "";
     if (drv < 0 || drv > 15)
         return "";
     for (struct cwd_node *c = cwds; c; c = c->next)
-        if (c->link == link && c->oid == oid)
-            return c->rel[drv];
-    return "";
+        if (c->link == link && c->oid == oid && (c->own & (1 << drv))) {
+            if (c->opr == opr)
+                return c->rel[drv];
+            if (c->opr == CWD_SHARED)
+                shared = c->rel[drv];
+        }
+    return shared;
 }
 
-static void cwd_set(int link, uint16_t oid, int drv, const char *rel)
+static void cwd_set(int link, uint16_t oid, int opr, int drv, const char *rel)
 {
     if (drv < 0 || drv > 15)
         return;
     for (struct cwd_node *c = cwds; c; c = c->next) {
-        if (c->link == link && c->oid == oid) {
+        if (c->link == link && c->oid == oid && c->opr == opr) {
+            c->own |= 1 << drv;
             snprintf(c->rel[drv], sizeof(c->rel[drv]), "%s", rel);
             return;
         }
@@ -157,6 +168,8 @@ static void cwd_set(int link, uint16_t oid, int drv, const char *rel)
         return;
     c->link = link;
     c->oid = oid;
+    c->opr = opr;
+    c->own = 1 << drv;
     snprintf(c->rel[drv], sizeof(c->rel[drv]), "%s", rel);
     c->next = cwds;
     cwds = c;
@@ -2213,16 +2226,19 @@ static int t_userfn(struct rq *q)
     if (!drive_ok(drv))
         return 0xFF;
     uint16_t oid = r[M_OID] | (r[M_OID + 1] << 8);
-    const char *cwd = cwd_get(q->lk->id, oid, drv);
+    const char *cwd = cwd_get(q->lk->id, oid, r[M_OPR], drv);
 
     switch (sub) {
-    case 0: { /* CHDIR */
+    case 0: { /* CHDIR; DH = 1: only for this process, the reply has DH = 2 */
+        int own = r[M_DH] == 1;
         char path[128], new_rel[256];
         memcpy(path, q->rec, 127);
         path[127] = 0;
         if (fat_resolve_dir(drv, cwd, path, new_rel, sizeof(new_rel)) || is_user_area(new_rel))
             return 0xFF;
-        cwd_set(q->lk->id, oid, drv, new_rel);
+        cwd_set(q->lk->id, oid, own ? r[M_OPR] : CWD_SHARED, drv, new_rel);
+        if (own)
+            r[M_DH] = 2;
         return 0;
     }
     case 1: { /* GETCWD */
@@ -2506,7 +2522,7 @@ static void fs_request1(struct link *lk, uint8_t *msg, int len, uint64_t now)
         q.drv = d == '?' ? (r[M_FCB + F_RC] & 0x0F) : d - 1;
         if (q.drv >= 0 && q.drv < 16) {
             uint16_t oid = r[M_OID] | (r[M_OID + 1] << 8);
-            q.cwd = cwd_get(lk->id, oid, q.drv);
+            q.cwd = cwd_get(lk->id, oid, r[M_OPR], q.drv);
         }
     }
     r[M_FCD] &= ~FCD_REPLY;
