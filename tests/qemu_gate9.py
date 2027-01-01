@@ -93,6 +93,7 @@ def main():
     def missing(what, drive):
         out = run("DIR %s:" % drive, "Abort)")
         check(what, "Not ready error" in out, out)
+        time.sleep(0.5)         # keys are dropped until it waits for the answer
         run("A")
 
     def on_disk():
@@ -140,8 +141,10 @@ def main():
         tst("a local drive offline right after a file is written", "W,0 1 0 FF", "00", "00")
         for _ in range(3):
             run("DIR F:")
-        time.sleep(3)
-        check("the buffers are still written to it", on_disk() == 640, "%d bytes" % on_disk())
+        end = time.time() + 30
+        while (kept := on_disk()) != 640 and time.time() < end:
+            time.sleep(1)
+        check("the buffers are still written to it", kept == 640, "%d bytes" % kept)
         missing("the session has no A:", "A")
 
         tst("log-off, and nothing more from that program", "O,0 1 C FF,0 2", "00", "01", "01")
@@ -161,6 +164,9 @@ def main():
         tst("log-off", "O", "00")
         run("E:")
         tst("everything is back", "P,0 0,1 0", "00", "00 " + " ".join(drives))
+        tst("log-off with a print job on a drive of the session", "0 1 12 81 01 01,L 6,O", "00", "00")
+        jobs = [os.path.join(b, f) for f in os.listdir(b) if f.upper().startswith("-PRINT-")]
+        check("the job has ended there", len(jobs) == 1 and open(jobs[0], "rb").read(3) == b"JOB", str(jobs))
     except AssertionError as e:
         check("no timeout", False, str(e))
     finally:

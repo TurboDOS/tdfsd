@@ -12,6 +12,8 @@
 ;   P  logs on in user area 0, privileged
 ;   O  logs off
 ;   W  writes 5 records to the new file A:KEPT.DAT
+;   L d  prints JOB to a print file on drive d (0 = A:), in no queue, and
+;        leaves it open
 ; Build: tests/build-cmd.sh drvtst  ->  build/DRVTST.CMD
         org 0
         times 0x100 db 0
@@ -57,6 +59,8 @@ step:   call skip
         je logon
         cmp al,'W'
         je write
+        cmp al,'L'
+        je list
         dec si
         call number
         jc quit
@@ -124,6 +128,26 @@ write:  mov di,rec
         call fcbfcn
         call answer
         jmp next
+list:   call number
+        jc quit
+        mov ch,al
+        mov dx,1                ; to a file, no queue
+        mov cl,27
+        call tfcn
+        mov dl,'J'
+        call put
+        mov dl,'O'
+        call put
+        mov dl,'B'
+        call put
+        jmp next
+put:    mov cl,5
+        push si
+        push es
+        int 0xE0
+        pop es
+        pop si
+        ret
 fcbfcn: mov dx,fcb
         push si
         push es
