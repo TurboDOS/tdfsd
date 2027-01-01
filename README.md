@@ -37,7 +37,8 @@ with Ethernet boot) are done.
   write (multi-record transfers included), file size, set random record, and
   T15 load file. It also answers the drive and clock T-functions a diskless
   slave sends (T9/T10 date and time from the Linux clock, T11, T19-T21,
-  T23-T26, T42).
+  T23-T26, T42). For a drive that it doesn't have, T19 returns 0xFF, which
+  `DIR` and `DRIVE` show as "Network error".
 * Sharing (phase 3): open modes from f5/f6 and the compatibility flags
   (exclusive, shared, read-only, permissive, mixed-mode) and the T44/T45
   sharing vectors are enforced across slaves; a conflicting open returns
