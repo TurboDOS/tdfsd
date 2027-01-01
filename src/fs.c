@@ -1873,7 +1873,7 @@ static void fat_host_dir(int drv, const char *rel, char *out, size_t n)
 }
 
 /* Is rel, relative to the drive root, in the directory of user 1-31
- * (user_dir)?  Those files are reached with the user number, not with CD. */
+ * (user_dir)?  Those files are reached with the user number, not with a path. */
 static int is_user_area(const char *rel)
 {
     char *end;
@@ -1975,6 +1975,17 @@ static int fat_split_path(int drv, const char *cwd, const char *in, char *parent
         return -1;
     snprintf(leaf, lsz, "%s", norm);
     return 0;
+}
+
+/* As fat_split_path, for MKDIR, RMDIR and the move, which don't look at the
+ * user number: 3 for a path into a user area (as CHDIR, it isn't there), 5
+ * for the directory of a user area itself. */
+static int fat_split_change(int drv, const char *cwd, const char *in, char *parent_rel, size_t psz, char *leaf,
+                            size_t lsz)
+{
+    if (fat_split_path(drv, cwd, in, parent_rel, psz, leaf, lsz) || is_user_area(parent_rel))
+        return 3;
+    return !parent_rel[0] && is_user_area(leaf) ? 5 : 0;
 }
 
 struct fat_ent {
@@ -2182,15 +2193,17 @@ static int fat_domvrn(struct rq *q, int drv, const char *cwd)
     memcpy(dst_in, q->rec + 64, 63);
     dst_in[63] = 0;
     char sp_rel[256], sleaf[32], dp_rel[256], dleaf[32];
-    if (fat_split_path(drv, cwd, src_in, sp_rel, sizeof(sp_rel), sleaf, sizeof(sleaf)))
-        return 3;
+    int rc = fat_split_change(drv, cwd, src_in, sp_rel, sizeof(sp_rel), sleaf, sizeof(sleaf));
+    if (rc)
+        return rc;
     char sdir[PATH_MAX - 300], sfound[256], sfull[PATH_MAX];
     fat_host_dir(drv, sp_rel, sdir, sizeof(sdir));
     if (fat_find_child(sdir, sleaf, sfound, sizeof(sfound)))
         return 2;
     snprintf(sfull, sizeof(sfull), "%s/%s", sdir, sfound);
-    if (fat_split_path(drv, cwd, dst_in, dp_rel, sizeof(dp_rel), dleaf, sizeof(dleaf)))
-        return 3;
+    rc = fat_split_change(drv, cwd, dst_in, dp_rel, sizeof(dp_rel), dleaf, sizeof(dleaf));
+    if (rc)
+        return rc;
     char ddir[PATH_MAX - 300], dfound[256], dfull[PATH_MAX];
     fat_host_dir(drv, dp_rel, ddir, sizeof(ddir));
     if (fat_find_child(ddir, dleaf, dfound, sizeof(dfound)) == 0) {
@@ -2266,8 +2279,9 @@ static int t_userfn(struct rq *q)
         char path[128], p_rel[256], leaf[32];
         memcpy(path, q->rec, 127);
         path[127] = 0;
-        if (fat_split_path(drv, cwd, path, p_rel, sizeof(p_rel), leaf, sizeof(leaf)))
-            return 3;
+        int rc = fat_split_change(drv, cwd, path, p_rel, sizeof(p_rel), leaf, sizeof(leaf));
+        if (rc)
+            return rc;
         char pdir[PATH_MAX - 300], found[256], full[PATH_MAX];
         fat_host_dir(drv, p_rel, pdir, sizeof(pdir));
         if (fat_find_child(pdir, leaf, found, sizeof(found)) == 0)
@@ -2281,8 +2295,9 @@ static int t_userfn(struct rq *q)
         char path[128], p_rel[256], leaf[32];
         memcpy(path, q->rec, 127);
         path[127] = 0;
-        if (fat_split_path(drv, cwd, path, p_rel, sizeof(p_rel), leaf, sizeof(leaf)))
-            return 3;
+        int rc = fat_split_change(drv, cwd, path, p_rel, sizeof(p_rel), leaf, sizeof(leaf));
+        if (rc)
+            return rc;
         char pdir[PATH_MAX - 300], found[256], full[PATH_MAX];
         fat_host_dir(drv, p_rel, pdir, sizeof(pdir));
         if (fat_find_child(pdir, leaf, found, sizeof(found)))
