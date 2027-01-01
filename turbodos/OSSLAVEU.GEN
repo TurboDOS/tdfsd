@@ -8,4 +8,5 @@ NITUND		; HDWNIT, BIOS 18.2 Hz clock tick
 MSTUND		; memory table (up to the UNDI stack) and sign-on message
 NETSVC		; serve requests from other machines (T-function 41 and more)
 USRSUP		; T-function 41 dispatcher: user modules USRFCA-USRFCH
+DRVTBL		; drives, user areas and search drive of the session
 PATCH		; patch space

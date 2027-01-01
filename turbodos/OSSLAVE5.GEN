@@ -7,4 +7,5 @@ NITPC		; HDWNIT, 50 Hz clock tick
 MSTPC		; memory table (640K) and sign-on message
 NETSVC		; serve requests from other machines (T-function 41 and more)
 USRSUP		; T-function 41 dispatcher: user modules USRFCA-USRFCH
+DRVTBL		; drives, user areas and search drive of the session
 PATCH		; patch space
