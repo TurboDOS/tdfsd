@@ -54,6 +54,7 @@ def session(tmp, system, card):
     os.makedirs(sysdir)
     for f in ("DIR.CMD", "COPY.CMD", "TYPE.CMD"):
         shutil.copy(os.path.join(CMDS, f), a)
+        os.chmod(os.path.join(a, f), 0o444)     # read-only: DIR shows a colon
     with open(os.path.join(a, "X.TXT"), "w", newline="") as f:
         f.write("hello from Linux\r\n\x1a")
     eport, lport, cport = free_port(), free_port(), free_port()

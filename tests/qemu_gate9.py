@@ -5,7 +5,9 @@
 Builds turbodos/OSMAST5 with the serial link, the RAM disk tests/DSKRAM.A as
 drive A: and the module DRVTBL of TurboDOS86, and boots it. Nobody is logged on
 at the start: build/DRVTST.CMD does what LOGON would do. TOOLDIR is as for
-scripts/sysgen.sh, CMDDIR holds DIR.CMD, TYPE.CMD and DO.CMD. Needs nasm.
+scripts/sysgen.sh, CMDDIR holds DIR.CMD, TYPE.CMD and DO.CMD, and MOUNT.CMD of
+TurboDOS86 cmds/ (without it, no checks of MOUNT and the heading of DIR). Needs
+nasm.
 """
 import os
 import shutil
@@ -20,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qemu_smoke import ROOT, Console, free_port, slave_qemu_args  # noqa: E402
 
 failures = []
+MOUNT = os.path.exists(os.path.join(CMDS, "MOUNT.CMD"))
 
 
 def check(what, ok, detail=""):
@@ -60,7 +63,7 @@ def main():
     subprocess.run([os.path.join(ROOT, "tests", "build-cmd.sh"), "drvtst"], check=True, stdout=subprocess.DEVNULL)
     for user in ("", "3", "5", "31"):
         os.makedirs(os.path.join(a, user), exist_ok=True)
-        for f in ("DIR.CMD", "TYPE.CMD", "DO.CMD"):
+        for f in ["DIR.CMD", "TYPE.CMD", "DO.CMD"] + ["MOUNT.CMD"] * MOUNT:
             shutil.copy(os.path.join(CMDS, f), os.path.join(a, user))
         shutil.copy(os.path.join(ROOT, "build", "DRVTST.CMD"), os.path.join(a, user))
     for name, text in ((a + "/3/USER3.TXT", "user 3"), (b + "/B.TXT", "this is B"),
@@ -91,7 +94,7 @@ def main():
         return out
 
     def missing(what, drive):
-        out = run("DIR %s:" % drive, "Abort)")
+        out = run("TYPE %s:X" % drive, "Abort)")
         check(what, "Not ready error" in out, out)
         time.sleep(0.5)         # keys are dropped until it waits for the answer
         run("A")
@@ -122,6 +125,19 @@ def main():
         tst("the machine gets H:, the session not", "0 4 15 81 01 01,0 0", "00", "00 " + " ".join(drives[:6]))
         tst("the session gets H: too", "0 2,0 0", "00", "00 " + " ".join(drives[:7]) + " 810101")
         tst("the machine as at the start", "0 5,0 2,0 0", "00", "00", "00 " + " ".join(drives))
+
+        for cmd, want in (
+                ("DIR E:", "Directory of E:/          TDFSD  remote 0101 A:"), ("DIR A:", "Directory of A:           CP/M   local"),
+                ("MOUNT G: AS B: ON 0101", "G: remote 0101 B:, TDFSD, "), ("TYPE G:B.TXT", "this is B"),
+                ("DIR G:", "B       .TXT    2K"), ("MOUNT DISPLAY", "G: remote 0101 B:"), ("MOUNT G: OFFLINE", "G: offline"),
+                ("DIR G:", "Invalid drive"), ("MOUNT A: AS A: ON B1", "That is a local drive"),
+                ("MOUNT G: AS B: ON 01", "Invalid node"), ("MOUNT K: AS B: ON 0101 ;M", "K: remote 0101 B:"),
+                ("MOUNT DISPLAY", "K: offline"), ("MOUNT RESTORE", "the machine's"), ("MOUNT DISPLAY", "K: remote 0101 B:"),
+                ("MOUNT RESTORE ;M", "at the start"), ("MOUNT RESTORE", "the machine's")) if MOUNT else ():
+            out = run(cmd)
+            check(cmd, want in out, out)
+        if not MOUNT:
+            print("no MOUNT.CMD in %s: MOUNT and the heading of DIR are not checked" % CMDS)
 
         out = run("DO OUT", "=04 =00 ")
         time.sleep(2)
@@ -154,6 +170,9 @@ def main():
             "0 1 F FF,1 1 3 03,2 1 0 05,N,0 1 F 81,0 2,1 1 0 00,2 1 0 01,0 4,0 5", *["00"] * 4, *["01"] * 6)
         missing("the user has no F:", "F")
         tst("the user areas: the own one and 3", "1 0", "00 03 05")
+        if MOUNT:
+            out = run("MOUNT RESTORE")
+            check("MOUNT is for privileged users", "Only a privileged user" in out, out)
         for area, prompt in (("0", "5E}"), ("7", "5E}"), ("3", "3E}")):
             out = run(area + ":")
             check("%s: gives %s" % (area, prompt), prompt in out, out)

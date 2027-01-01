@@ -230,7 +230,9 @@ the session changes or has offline is still written and served. Privileged
 users may change them, and any program while nobody is logged on; a log-off
 puts everything back. The calls are at the top of
 [`DRVTBL.A`](https://github.com/TurboDOS/TurboDOS86/blob/main/DRVTBL.A).
-There is no command for them yet. `tests/qemu_gate9.py` tests it.
+The command is `MOUNT`, from `cmds/` of TurboDOS86 (`MOUNT O: AS A: ON 0102`),
+and `DIR` shows where a drive is. `tests/qemu_gate9.py` tests both the calls and
+the command.
 
 tdfsd itself doesn't know about these limits: what a machine may reach is
 set by the `drive` lines of its configuration.

@@ -82,6 +82,7 @@ def main():
         t0 = time.time()
         con.read_until("}", 60)
         print("booted in %.1f s" % (time.time() - t0))
+        os.chmod(os.path.join(a, "DIR.CMD"), 0o444)     # read-only files have a colon
         run("DIR", "DIR     :CMD")
         run("TYPE LINUX.TXT", "Line 039 written on Linux")
         t0 = time.time()
