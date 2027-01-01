@@ -967,6 +967,34 @@ class FsTest(unittest.TestCase):
             self.assertEqual(self.fatdir(1), (0, b"\\" + d.replace(b"/", b"\\")), d)
         self.assertEqual(self.fatdir(0, b"/")[0], 0)
 
+    def test_directory_changes_not_in_user_areas(self):
+        """MKDIR, RMDIR and the move don't look at the user number, so user areas are not for them"""
+        move = lambda old, new: self.fatdir(7, old.ljust(64, b"\0") + new)[0]
+        for path, data in (("X.TXT", b"zero"), ("7/X.TXT", b"seven"), ("7/SUB/Y.TXT", b"sub"),
+                           ("77/X.TXT", b"no area"), ("DIR/7/X.TXT", b"no area")):
+            self.host(path, data)
+        os.makedirs(os.path.join(self.a, "8"))
+
+        def tree():
+            return sorted(os.path.join(d, n) for d, dirs, files in os.walk(self.a) for n in dirs + files)
+        before = tree()
+        for old, new in ((b"/7/X.TXT", b"/OUT.TXT"), (b"/X.TXT", b"/7/IN.TXT"), (b"X.TXT", b"DIR/../7/IN.TXT"),
+                         (b"/7/SUB/Y.TXT", b"/OUT.TXT"), (b"/7/X.TXT", b"/7/Z.TXT"), (b"A:/7/X.TXT", b"/OUT.TXT")):
+            self.assertEqual(move(old, new), 3, (old, new))
+        for old, new in ((b"/7", b"/SEVEN"), (b"/DIR", b"/9"), (b"/DIR", b"/8")):       # a whole area
+            self.assertEqual(move(old, new), 5, (old, new))
+        for sub, path, al in ((3, b"/7/NEW", 3), (3, b"/9", 5), (4, b"/7/SUB", 3), (4, b"/8", 5)):
+            self.assertEqual(self.fatdir(sub, path)[0], al, (sub, path))
+        self.assertEqual(tree(), before)
+        # Other directories, also with such names
+        self.assertEqual(move(b"/77/X.TXT", b"/DIR/7/Z.TXT"), 0)
+        self.assertEqual(move(b"/DIR/7/X.TXT", b"/77/X.TXT"), 0)
+        self.assertEqual(move(b"/X.TXT", b"/77/X.TXT"), 5)                # there is one
+        self.assertEqual(self.fatdir(3, b"/DIR/9")[0], 0)
+        self.assertEqual(self.fatdir(4, b"/DIR/9")[0], 0)
+        self.assertEqual(self.fatdir(3, b"/33")[0], 0)
+        self.assertEqual(self.fatdir(4, b"/33")[0], 0)
+
     def test_directory_of_one_process(self):
         """FATDIR function 0 with DH = 1: the directory is only for this process"""
         for d in ("OWN1", "OWN2", "ALL"):
