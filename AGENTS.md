@@ -213,6 +213,7 @@ python3 tests/qemu_gate5.py TOOLDIR [--ne2k|--virtio]
 python3 tests/qemu_gate6.py CMDDIR [--ne2k|--eboot|--virtio|--vboot]
 python3 tests/qemu_gate7.py TOOLDIR CMDDIR [--ne2k|--virtio]   # after a change to ATTACH or tdattach
 python3 tests/qemu_gate8.py TOOLDIR CMDDIR     # W5300 card: OSMAST5, a system with its own disk
+python3 tests/qemu_gate9.py TOOLDIR CMDDIR     # DRVTBL: drives and user areas of a session
 python3 tests/test_w53test.py CMDDIR           # W5300 card: the check program W53TEST
 python3 tests/qemu_smoke.py build/tdosboot.img SYSDIR --restart
 ```

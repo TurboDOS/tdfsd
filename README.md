@@ -221,6 +221,20 @@ details, and the `assign`, `peer`, `nodefile` and `route` settings, are in
 has two slaves call each other with it. Older drivers keep a private link,
 as before.
 
+### Drives of a session
+
+The slaves link the module `DRVTBL` of TurboDOS86. The session then has its
+own drive table, a list of the user areas that a normal user may change to,
+and a search drive. `DSKAST` stays the table of the machine, so a drive that
+the session changes or has offline is still written and served. Privileged
+users may change them, and any program while nobody is logged on; a log-off
+puts everything back. The calls are at the top of
+[`DRVTBL.A`](https://github.com/TurboDOS/TurboDOS86/blob/main/DRVTBL.A).
+There is no command for them yet. `tests/qemu_gate9.py` tests it.
+
+tdfsd itself doesn't know about these limits: what a machine may reach is
+set by the `drive` lines of its configuration.
+
 ### A machine's console on Linux
 
 `scripts/tdattach` uses the console of a TurboDOS machine from a Linux
@@ -246,7 +260,7 @@ terminal or script, through tdfsd. The machine needs the module
 | `boot/bootser.asm` | boot loader (NASM) |
 | `turbodos/` | TASM sources of the PC modules (`CKTSER` serial, `CKTNE2` NE2000, `CKTVIO` virtio-net, `CKTW53` W5300 card, `ATTACH` remote console), `OSSLAVEQ` / `N` / `V` / `5` `.GEN` / `.PAR`, `OSMAST5` (example with its own disks) |
 | `scripts/` | `build-boot.sh`, `sysgen.sh`, `run-qemu.sh`, `tdattach` (a machine's console on Linux), `patch-w53.py` and `make-w53-zip.sh` (W5300 card) |
-| `tests/` | `test_link.py` (protocol), `test_fs.py` (file functions), `test_ether.py` (Ethernet transport, UDP and raw on `lo`), `peer.py` (Python requester), `qemu_smoke.py` (boot and restart), `qemu_gate.py` (phase 2 commands in QEMU), `qemu_gate3.py` (build in the slave, two slaves and a lock), `qemu_gate4.py` (printing, serial line), `qemu_gate5.py` (two slaves call each other with T-function 41), `qemu_gate6.py` (boot id, and a pause of tdfsd), `qemu_gate7.py` (ATTACH and tdattach), `qemu_gate8.py`, `test_w53test.py`, `w53test.asm`, `w53echo.py`, `qemu-w5300/` (W5300 card), `test_route.py` (nodes and routing), `test_attach.py` (tdattach), `randtest.asm` / `locktest.asm` / `lsttest.asm` / `t41call.asm` / `delay.asm` (test programs, built with `build-cmd.sh`) |
+| `tests/` | `test_link.py` (protocol), `test_fs.py` (file functions), `test_ether.py` (Ethernet transport, UDP and raw on `lo`), `peer.py` (Python requester), `qemu_smoke.py` (boot and restart), `qemu_gate.py` (phase 2 commands in QEMU), `qemu_gate3.py` (build in the slave, two slaves and a lock), `qemu_gate4.py` (printing, serial line), `qemu_gate5.py` (two slaves call each other with T-function 41), `qemu_gate6.py` (boot id, and a pause of tdfsd), `qemu_gate7.py` (ATTACH and tdattach), `qemu_gate8.py`, `qemu_gate9.py` (`DRVTBL`, with a RAM disk), `test_w53test.py`, `w53test.asm`, `w53echo.py`, `qemu-w5300/` (W5300 card), `test_route.py` (nodes and routing), `test_attach.py` (tdattach), `randtest.asm` / `locktest.asm` / `drvtst.asm` / `lsttest.asm` / `t41call.asm` / `delay.asm` (test programs, built with `build-cmd.sh`) |
 | `docs/link-protocol.md` | link protocol |
 | `docs/w5300.md`, `docs/w5300-agents.md` | the S-100 card with a W5300: guide for people, notes for agents |
 | `docs/attach.md` | ATTACH and tdattach: a machine's console on Linux |
