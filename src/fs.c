@@ -2355,8 +2355,15 @@ static int t_function(struct rq *q)
     case 42: /* reorganize directory */
         return drive_ok(dl) ? 0 : 0xFF;
     case 19:
-        blocks_info(dl, &total, &freeb);
         r[M_CL] = 8; /* directory blocks */
+        if (!drive_ok(dl)) {
+            /* No such drive: 0xFF, as for a machine that is not there. CPMSUP and programs that don't look
+             * at it count with the rest, so that is the smallest full disk */
+            put_word(r + M_DL, 0);
+            put_word(r + M_BL, 1);
+            return 0xFF;
+        }
+        blocks_info(dl, &total, &freeb);
         put_word(r + M_DL, freeb);
         put_word(r + M_BL, total);
         return 4 | 0x80; /* 2K blocks, fixed disk */

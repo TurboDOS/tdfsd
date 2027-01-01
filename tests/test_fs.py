@@ -492,8 +492,12 @@ class FsTest(unittest.TestCase):
         total, free = struct.unpack_from("<H", r, 0x10)[0], struct.unpack_from("<H", r, 0x0E)[0]
         self.assertGreater(total, 0)
         self.assertLessEqual(free, total)
+        r = self.p.request(tfn(19, dl=15))  # no drive P: an error, and room for nothing
+        self.assertEqual((r[M_AL], struct.unpack_from("<H", r, 0x0E)[0]), (0xFF, 0))
         r = self.p.request(tfn(21, dl=1, dh=0xFF))
         self.assertEqual((r[M_AL], r[0x10], r[0x11]), (0, 0xFF, 0xFF))  # B: ready, read-only
+        r = self.p.request(tfn(21, dl=15, dh=0xFF))
+        self.assertEqual(r[0x10], 0)  # P: not ready
         r = self.p.request(tfn(10))
         days = struct.unpack_from("<H", r, 0x10)[0]
         self.assertGreater(days, 28000)  # after 2024

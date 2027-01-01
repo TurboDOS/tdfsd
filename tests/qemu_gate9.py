@@ -131,6 +131,7 @@ def main():
                 ("MOUNT G: AS B: ON 0101", "G: remote 0101 B:, TDFSD, "), ("TYPE G:B.TXT", "this is B"),
                 ("DIR G:", "B       .TXT    2K"), ("MOUNT DISPLAY", "G: remote 0101 B:"), ("MOUNT G: OFFLINE", "G: offline"),
                 ("DIR G:", "Invalid drive"), ("MOUNT A: AS A: ON B1", "That is a local drive"),
+                ("MOUNT G: AS P: ON 0101", "that drive is not ready"), ("DIR G:", "Network error"),
                 ("MOUNT G: AS B: ON 01", "Invalid node"), ("MOUNT K: AS B: ON 0101 ;M", "K: remote 0101 B:"),
                 ("MOUNT DISPLAY", "K: offline"), ("MOUNT RESTORE", "the machine's"), ("MOUNT DISPLAY", "K: remote 0101 B:"),
                 ("MOUNT RESTORE ;M", "at the start"), ("MOUNT RESTORE", "the machine's")) if MOUNT else ():
