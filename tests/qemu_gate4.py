@@ -2,12 +2,13 @@
 
     python3 tests/qemu_gate4.py CMDDIR
 
-CMDDIR holds the TurboDOS .CMD files (QUEUE, PRINT, PRINTER, COPY).  Part 1
+CMDDIR holds the TurboDOS .CMD files (QUEUE, PRINT, PRINTER, COPY, DIR).  Part 1
 boots a slave over TCP and checks that printed output lands in the tdfsd
 spool directory:
 
   QUEUE LINUX.TXT             T30 from tdfsd drive A:
   LSTTEST                     list output in spool mode (-PRINT-A.nnn + T30)
+  DIR LINUX.TXT ;L            the same from DIR, and nothing on the console
   PRINT P=A, LSTTEST          direct mode to a remote printer (T32)
   PRINT Q=B                   queue validation (T30 with BL=-1)
   PRINTER B Q=A, LSTTEST      queue B has no printer: job held ...
@@ -112,6 +113,15 @@ def main():
         run(con, "LSTTEST")
         new_job(before, "A-", lst)
         check("  spool file removed from A:", not glob.glob(os.path.join(a, "-PRINT*")), str(os.listdir(a)))
+        before = jobs()
+        out = run(con, "DIR LINUX.TXT ;L")
+        for _ in range(40):
+            new = [x for x in jobs() if x not in before]
+            if new:
+                break
+            time.sleep(0.05)
+        text = open(os.path.join(spool, new[0])).read() if new else ""
+        check("  job of DIR", "LINUX   .TXT" in text and "1 FILE" in text and "LINUX   .TXT" not in out, text + out)
         run(con, "PRINT P=A", "PRINTER A")
         before = jobs()
         run(con, "LSTTEST")
