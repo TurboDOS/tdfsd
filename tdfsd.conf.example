@@ -6,7 +6,8 @@ suffix   = Q                # suffix answered to a suffix query
 sysdrive = A                # system drive reported to booting slaves
 
 # Remote drives. A: holds the TurboDOS commands. P: is left for a local disk.
-# Add " ro" at the end of a line to serve that drive read-only.
+# Add " ro" at the end of a line to serve that drive read-only, and " long" to
+# show files with long names to programs that only know 8.3 (TH~71T37.TXT).
 drive A = /srv/tdos/A
 drive B = /srv/tdos/B
 #drive C = /srv/tdos/C ro

@@ -247,6 +247,96 @@ process, and the current directories belong to the node.
 tdfsd keys its own sessions by link as well as by originator, so private
 links may all keep using `0x0100`.
 
+## Files with long names
+
+### Short names for long ones
+
+A name that doesn't fit 8.3 gets a short one for programs with FCBs. It is
+calculated from the name alone:
+
+1. FNV-1a, 64 bits, over the bytes of the name as it is on the host (UTF-8).
+   Then the upper 32 bits are XORed into the lower ones.
+2. The result modulo 36^5, as five digits `0` to `9`, `A` to `Z`.
+3. The first two characters of the name that an FCB can have, in capitals, `_`
+   where there are fewer, then `~` and the five digits. The extension is the
+   first three such characters behind the last period.
+
+`This is a really long filename.txt` is `TH~71T37.TXT`. This never changes.
+
+A name that fits 8.3 is its own short name. Where two files of a directory have
+the same one, a file whose name fits wins. Without such a file nobody can say
+which is meant: neither is shown or opened. A file that no FCB can name is still
+there for LONGNAME. Names of two files that differ in capitals only follow the
+same rule, and the one in capitals wins.
+
+FCB functions show such files only on a drive with ` long` in tdfsd.conf. GETCWD and
+CHDIR of FATDIR use the short names of directories on every drive.
+
+### The module LONGNAME
+
+Files and directories by path. T-function 41 with BL = 0 and `LONGNAME` in the
+record returns the base in BL, as for FATDIR: 10h. An older tdfsd says 0FFh in AL. The functions are
+base + 0 to 17, with 10h + the drive (0-15) in CH and the record of 128 bytes in both
+directions. AL is 0, an error number of Linux, or:
+
+| AL | |
+|---|---|
+| 1 | NEXT: no more entries |
+| 76 | the name fits two files that differ in capitals only |
+| 0FEh | parts of the path are missing, after a restart of tdfsd: send it again from the start |
+| 0FFh | no such function |
+
+| | Function | Request | Reply |
+|---|---|---|---|
+| 0 | PUT | [0-1] offset in the text, [2] length, [4...] up to 124 bytes of it | |
+| 1 | OPEN | path | [0-25] file, attributes; [32-39] size |
+| 2 | DIROPEN | path | [0-3] number of the listing |
+| 3 | NEXT | [0-3] number, [4-7] index, 0 at first | entry, [28-31] next index |
+| 4 | DIRCLOSE | [0-3] number | |
+| 5 | STAT | path | entry |
+| 6 | STATH | file | entry of an open file |
+| 7 | NAME | [0-1] offset | 128 bytes more of the last name or path that was sent |
+| 8 | DELETE | path | |
+| 9 | RENAME | old path, 0, new path | |
+| 10, 11 | MKDIR, RMDIR | path | |
+| 12 | CHANGE | path, [6...] change | |
+| 13 | CHDIR | path; BH = 1 if it begins with `/` | the short path as an entry has a name |
+| 14 | GETCWD | | the long path as an entry has a name |
+| 15 | READ | file, [25] length up to 96, [26-31] position | [25] length, [32...] data |
+| 16 | WRITE | file, [25] length, [26-31] position, [32...] data | |
+| 17 | SETLEN | file, [26-31] new length | |
+
+Numbers have the low byte first.
+
+**A request with a path:** [0-1] length of the whole text, [2] user area, [3] user
+area of the new name (RENAME), [4] sharing: the modes of an FCB, [5] flags, [16...] the last 112 bytes of the
+text. What is before them goes ahead with PUT. A path has at most 1,023 bytes. It is UTF-8,
+with `/`, `.` and `..`, and begins in the current directory of the process, or
+with `/` in the root. Periods and spaces at the end of a name don't count.
+User areas 1 to 31 have no directories. Flags: 1 make the file if
+it isn't there, 2 it may not be there, 4 empty it, 8 don't look for a Global file of user 0.
+
+**How a name is found:** as it is written, then without regard to capitals (two matches are
+error 76), then as a short name. A new name is stored as it was typed.
+
+**A file** is its name in an FCB, the user area, and bytes 12 to 24 of the FCB, with the token of
+tdfsd. C33 and C34 take the same token and are the way to move whole records: READ and
+WRITE are for what doesn't fit them. C16 closes the file, and so does the end of the process.
+After a restart of tdfsd the file is opened again, as with an FCB.
+
+**An entry:** [0-7] size, [8] attributes, [10-11] and [12-13] date and time of the last change as FAT has
+them, [14-24] short name, blank if it has none, [26-27] length of the name, [32...] the first 96
+bytes of it. NAME returns the rest. Attributes: 01h read-only, 02h hidden (f3, or a name
+that begins with a period), 04h Global, 10h directory, 20h archive (**clear** when t3 is set), 40h
+FIFO, 80h f2 (a sub-directory of TurboDOS/PC).
+
+**A change:** [6] which count: 1 attributes, 2 last change, 8 last access; [7] attributes; [8-9] and
+[10-11] date and time of the last change; [12-13] date of the last access.
+
+A listing is made by DIROPEN and doesn't change. A process can have 16 of them, and they end
+with the process. RENAME never replaces a file. A file that only the same process has
+open can be renamed, and stays open. An open file can't be deleted.
+
 ## Slave download
 
 A diskless TurboDOS slave is booted with the download exchange that TurboDOS

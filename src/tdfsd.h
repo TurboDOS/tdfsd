@@ -94,6 +94,7 @@ struct config {
     uint8_t sysdrive;     /* system drive reported to slaves (0 = A) */
     char drive[16][1024]; /* host directory per remote drive, "" = none */
     int drive_ro[16];     /* drive served read-only */
+    int drive_long[16];   /* programs with FCBs see long-named files by a short name */
     int no_listen;        /* listen = none: serial lines only */
     int ntty;             /* serial lines (tty = /dev/ttyS0 115200 [rtscts]) */
     struct {

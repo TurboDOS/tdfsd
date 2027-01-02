@@ -194,6 +194,7 @@ static int open_tty(int n)
  *   sysdrive = A
  *   drive A = /srv/tdos/A
  *   drive C = /srv/tdos/C ro      (read-only)
+ *   drive D = /srv/tdos/D long    (long names get short ones)
  *   tty = /dev/ttyS0 115200 [rtscts] (a real serial line; repeatable)
  *   ether = udp:127.0.0.1:7011    (Ethernet frames in UDP: QEMU -netdev dgram)
  *   ether = eth0                  (raw Ethernet, EtherType 0x88B5; needs CAP_NET_RAW)
@@ -331,10 +332,15 @@ static void read_config(const char *path, int must_exist)
                 fprintf(stderr, "%s:%d: bad drive letter\n", path, ln);
                 exit(2);
             }
-            size_t vl = strlen(v);
-            if (vl > 3 && !strcasecmp(v + vl - 3, " ro")) {
-                cfg.drive_ro[n] = 1;
-                v[vl - 3] = 0;
+            for (;;) { /* options behind the directory */
+                size_t vl = strlen(v), ol;
+                if (vl > 3 && !strcasecmp(v + vl - 3, " ro"))
+                    cfg.drive_ro[n] = 1, ol = 3;
+                else if (vl > 5 && !strcasecmp(v + vl - 5, " long"))
+                    cfg.drive_long[n] = 1, ol = 5;
+                else
+                    break;
+                v[vl - ol] = 0;
                 v = trim(v);
             }
             snprintf(cfg.drive[n], sizeof(cfg.drive[n]), "%s", v);
