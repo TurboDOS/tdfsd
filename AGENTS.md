@@ -174,6 +174,8 @@ disagree, tell John before you pick one.
 | `src/link.c` | link protocol: framing, CRC, DATA/ACK, HELLO, PING, Ethernet frames |
 | `src/msg.c` | TurboDOS message dispatch, slave download |
 | `src/fs.c` | file functions (C-functions and T-functions), sharing, locks |
+| `src/names.c` | host names, FCB names, and the short names of long ones |
+| `src/longname.c` | files and directories by path: the module LONGNAME for T-function 41 |
 | `src/prt.c` | printing and the spool directory |
 | `src/tdfsd.h` | shared definitions, message offsets |
 | `turbodos/*.A` | TurboDOS driver modules in TASM syntax: `CKTSER` (serial), `CKTNE2` (NE2000), `CKTVIO` (virtio-net), `CKTW53` (S-100 card with a W5300, over UDP: docs/w5300-agents.md), `CONPC`, `NITPC`, `MSTPC`, `ATTACH` (remote console, optional: docs/attach.md) |
@@ -187,10 +189,10 @@ disagree, tell John before you pick one.
 
 ```sh
 make                 # tdfsd (C, gnu11, no dependencies beyond libc)
-make test            # link, fs, ether, route, multi and attach suites: no QEMU needed
+make test            # link, fs, ether, route, multi, attach and names suites: no QEMU needed
 ```
 
-Run `make test` after any change to `src/`. All six suites must pass.
+Run `make test` after any change to `src/`. All seven suites must pass.
 
 Building the TurboDOS side needs tools that are not in this repository:
 
@@ -214,6 +216,7 @@ python3 tests/qemu_gate6.py CMDDIR [--ne2k|--eboot|--virtio|--vboot]
 python3 tests/qemu_gate7.py TOOLDIR CMDDIR [--ne2k|--virtio]   # after a change to ATTACH or tdattach
 python3 tests/qemu_gate8.py TOOLDIR CMDDIR     # W5300 card: OSMAST5, a system with its own disk
 python3 tests/qemu_gate9.py TOOLDIR CMDDIR     # DRVTBL: drives and user areas of a session
+python3 tests/qemu_gate10.py CMDDIR [--ne2k|--virtio]   # long names with old programs
 python3 tests/test_w53test.py CMDDIR           # W5300 card: the check program W53TEST
 python3 tests/qemu_smoke.py build/tdosboot.img SYSDIR --restart
 ```
@@ -256,6 +259,8 @@ sysgen.sh, then run gates 2 and 3 on every transport that uses it.
   `docs/simh-test.md`), CKTW55 in EmulatorKit. The DOS clients in
   TurboDOS/tpcnet (`src/link.inc`) speak version 1 as polled peers: keep
   tdfsd working with them.
+* **The short names of long ones never change.** `short_of` in `src/names.c` is
+  the same in every tdfsd for ever: programs and do-files keep such names.
 * **Boot loaders stay at protocol version 1.** They send plain ACKs and
   never set seq bits 5-7. tdfsd learns the peer's version from each HELLO.
 * **Keep the boot images stable.** `bootser.bin` (Q) and `bootserE.bin` must

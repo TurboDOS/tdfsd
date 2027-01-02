@@ -9,7 +9,9 @@
  *
  * Host layout: remote drive X is a directory, user 0 is that directory and
  * user n (1-31) is its subdirectory "n".  Host names that fit 8.3 are shown
- * in upper case and matched without regard to case.  Attributes f1-f4, t2
+ * in upper case and matched without regard to case.  Others are left out, or
+ * get a calculated short name on a drive with "long" in its line of the
+ * configuration (names.c).  Attributes f1-f4, t2
  * and t3 live in the user.turbodos.attr xattr (the emu2-cpm86 format); t1
  * (read-only) is the host write permission.
  *
@@ -20,7 +22,7 @@
  * FIFO files (attribute f1) work as in FFOMGR: record 0 is the header, the
  * rest a ring of records.  The header in the file is the only state.
  */
-#include "tdfsd.h"
+#include "fs.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -38,64 +40,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define XATTR_NAME "user.turbodos.attr"
-#define A_F1 0x01 /* FIFO */
-#define A_T2 0x10 /* global */
-#define A_T3 0x20 /* archived */
-
-#define MAXREC 0x100000u /* 1,048,576 records = 128 MB */
-#define NHANDLES 512
-#define TOKEN0 'T'
-#define TOKEN1 'D'
-
-/* FCB field offsets (from the drive byte) */
-#define F_DR 0
-#define F_EX 12
-#define F_S1 13
-#define F_S2 14
-#define F_RC 15
-#define F_D0 16
-#define F_CR 32
-#define F_R0 33
-#define F_COMPAT 36
-
 /* ---- handles ----------------------------------------------------------- */
-
-/* Open modes as access and deny bits: exclusive = access RW deny RW,
- * shared = access RW, read-only = access R deny W (deny nothing with the
- * mixed-mode COMPAT flag), permissive = access R plus a write lock taken on
- * the first write.  Two opens of one file by different owners conflict when
- * one's access meets the other's deny. */
-#define ACC_R 1
-#define ACC_W 2
-#define MODE_PERM 0x10   /* permissive */
-#define MODE_SHARED 0x20 /* record locks honoured */
-
-struct lock {
-    uint64_t start, len;
-    int bytes; /* 0 = 128-byte records (C42), 1 = byte region (T46) */
-};
-
-struct handle {
-    int used;
-    uint16_t gen;
-    int fd;
-    int writable; /* host fd opened O_RDWR, file and drive writable */
-    uint8_t acc, deny, mode;
-    int wlock;    /* permissive: this open has written */
-    int all_lock; /* C42 all-inclusive lock */
-    int byname;   /* reopened for a stale token: its mode byte + 100h */
-    int fifo;     /* attribute f1: C20/C21 take and append records */
-    struct lock *locks;
-    int nlocks, caplocks;
-    dev_t dev;
-    ino_t ino;
-    int drv, user;
-    int link;     /* owner: link id and session key */
-    uint8_t sess[5];
-    uint64_t lru;
-    char path[PATH_MAX];
-};
 
 static struct handle handles[NHANDLES];
 static uint16_t gen_counter;
@@ -103,41 +48,24 @@ static uint64_t lru_clock;
 
 /* ---- sessions ---------------------------------------------------------- */
 
-struct dirent32 {
-    uint8_t e[32];
-};
-
-struct session {
-    struct session *next;
-    int link;
-    uint8_t key[5]; /* OID (2), OPR, LVL, and spare */
-    /* search state */
-    struct dirent32 *found;
-    int nfound, pos;
-    /* multi-record write: error reply held until the last message */
-    int wr_failed;
-    uint8_t wr_reply[LK_MAXMSG];
-};
-
 static struct session *sessions;
 
 /* Per-(link, originator_node) current working directory per drive.
  * Persists across T0 process exits; cleared on link/node reset.
  * A process (OPR) that asks for it, FATDIR 0 with DH = 1, gets directories of
  * its own on the drives in `own`. All others share those of the node. */
-#define CWD_SHARED (-1)
 struct cwd_node {
     struct cwd_node *next;
     int link;
     uint16_t oid;
     int opr;      /* or CWD_SHARED */
     uint16_t own; /* drives, one bit each */
-    char rel[16][256]; /* "" = drive root, else e.g. "JRL" or "JRL/SUB" */
+    char rel[16][REL_MAX]; /* "" = drive root, else e.g. "JRL" or "JRL/SUB" */
 };
 
 static struct cwd_node *cwds;
 
-static const char *cwd_get(int link, uint16_t oid, int opr, int drv)
+const char *cwd_get(int link, uint16_t oid, int opr, int drv)
 {
     const char *shared = "";
     if (drv < 0 || drv > 15)
@@ -152,7 +80,7 @@ static const char *cwd_get(int link, uint16_t oid, int opr, int drv)
     return shared;
 }
 
-static void cwd_set(int link, uint16_t oid, int opr, int drv, const char *rel)
+void cwd_set(int link, uint16_t oid, int opr, int drv, const char *rel)
 {
     if (drv < 0 || drv > 15)
         return;
@@ -220,7 +148,12 @@ static struct session *session_get(struct link *lk, const uint8_t *q, int create
 /* a lock was released or a FIFO changed: retry the requests that wait */
 static int wake_pending;
 
-static void handle_close(struct handle *h)
+void fifo_changed(void)
+{
+    wake_pending = 1;
+}
+
+void handle_close(struct handle *h)
 {
     if (!h->used)
         return;
@@ -244,7 +177,7 @@ static int same_file(const struct handle *a, const struct handle *b)
 }
 
 /* Is the file at PATH open by anyone but (link, key)? */
-static int open_by_other(const char *path, int link, const uint8_t *key)
+int open_by_other(const char *path, int link, const uint8_t *key)
 {
     struct stat st;
     if (stat(path, &st))
@@ -257,8 +190,48 @@ static int open_by_other(const char *path, int link, const uint8_t *key)
     return 0;
 }
 
+/* Is it open through LONGNAME? */
+int open_by_path(const char *path)
+{
+    struct stat st;
+    if (stat(path, &st))
+        return 0;
+    for (int i = 0; i < NHANDLES; i++)
+        if (handles[i].used && handles[i].bypath && handles[i].dev == st.st_dev && handles[i].ino == st.st_ino)
+            return 1;
+    return 0;
+}
+
+/* PATH after FROM has become TO.  0 if it isn't FROM or in it. */
+static int moved(const char *path, const char *from, const char *to, char *out, size_t n)
+{
+    size_t len = strlen(from);
+    if (strncmp(path, from, len) || (path[len] && path[len] != '/'))
+        return 0;
+    return (size_t)snprintf(out, n, "%s%s", to, path + len) < n;
+}
+
+/* The file or directory FROM is called TO now: files that are open and
+ * current directories go along. */
+void path_moved(const char *from, const char *to)
+{
+    char path[sizeof(cfg.drive[0]) + REL_MAX + 1], out[PATH_MAX];
+    for (int i = 0; i < NHANDLES; i++)
+        if (handles[i].used && moved(handles[i].path, from, to, out, sizeof(out)))
+            strcpy(handles[i].path, out);
+    for (struct cwd_node *c = cwds; c; c = c->next)
+        for (int drv = 0; drv < 16; drv++) {
+            size_t root = strlen(cfg.drive[drv]);
+            if (!root || !c->rel[drv][0])
+                continue;
+            snprintf(path, sizeof(path), "%.1023s/%.1023s", cfg.drive[drv], c->rel[drv]);
+            if (moved(path, from, to, out, sizeof(out)) && !strncmp(out, cfg.drive[drv], root) && out[root] == '/')
+                snprintf(c->rel[drv], sizeof(c->rel[drv]), "%s", out + root + 1);
+        }
+}
+
 /* Close this owner's handles on PATH (implicit close before delete etc.) */
-static void close_own(const char *path, int link, const uint8_t *key)
+void close_own(const char *path, int link, const uint8_t *key)
 {
     struct stat st;
     if (stat(path, &st))
@@ -315,6 +288,7 @@ static void session_free(struct session *s)
 {
     pend_drop(s->link, s->key);
     prt_session_end(s->link, s->key);
+    ln_session_end(s);
     for (int i = 0; i < NHANDLES; i++)
         if (handles[i].used && handles[i].link == s->link && !memcmp(handles[i].sess, s->key, 5))
             handle_close(&handles[i]);
@@ -377,96 +351,6 @@ void fs_node_reset(struct link *lk, uint16_t node)
 
 /* ---- names ------------------------------------------------------------- */
 
-static int valid_char(int c)
-{
-    return c > ' ' && c < 0x7F && !strchr(".?*:;,=<>[]|/\\\"", c);
-}
-
-/* TurboDOS/PC keeps the MS-DOS "." and ".." entries of a sub-directory as
- * files of those names in the sub-directory's user area.  On the host they
- * are hidden dot files. */
-#define HOST_DOT ".TPCDOT"
-#define HOST_DOTDOT ".TPCDOTDOT"
-
-static int dots11(const uint8_t *n)
-{
-    int k = 0;
-    while (k < 2 && (n[k] & 0x7F) == '.')
-        k++;
-    if (k == 0)
-        return 0;
-    for (int i = k; i < 11; i++)
-        if ((n[i] & 0x7F) != ' ')
-            return 0;
-    return k;
-}
-
-/* Host name -> 11-byte FCB name.  Returns 0 if it doesn't fit 8.3. */
-static int host_to_11(const char *h, uint8_t out[11])
-{
-    memset(out, ' ', 11);
-    if (!strcasecmp(h, HOST_DOT) || !strcasecmp(h, HOST_DOTDOT)) {
-        out[0] = '.';
-        if (strlen(h) > strlen(HOST_DOT))
-            out[1] = '.';
-        return 1;
-    }
-    const char *dot = strrchr(h, '.');
-    size_t nl = dot ? (size_t)(dot - h) : strlen(h);
-    size_t tl = dot ? strlen(dot + 1) : 0;
-    if (nl == 0 || nl > 8 || tl > 3 || (dot && tl == 0))
-        return 0;
-    for (size_t i = 0; i < nl; i++) {
-        if (!valid_char((unsigned char)h[i]))
-            return 0;
-        out[i] = (uint8_t)toupper((unsigned char)h[i]);
-    }
-    for (size_t i = 0; i < tl; i++) {
-        if (!valid_char((unsigned char)dot[1 + i]))
-            return 0;
-        out[8 + i] = (uint8_t)toupper((unsigned char)dot[1 + i]);
-    }
-    return 1;
-}
-
-/* 11-byte FCB name (attribute bits stripped) -> host name, upper case.
- * Returns 0 for an invalid name. */
-static int name11_to_host(const uint8_t *n, char *out)
-{
-    int k = 0, i;
-    int dots = dots11(n);
-    if (dots) {
-        strcpy(out, dots == 1 ? HOST_DOT : HOST_DOTDOT);
-        return 1;
-    }
-    for (i = 0; i < 8 && (n[i] & 0x7F) != ' '; i++) {
-        int c = toupper(n[i] & 0x7F);
-        if (!valid_char(c))
-            return 0;
-        out[k++] = (char)c;
-    }
-    if (i == 0)
-        return 0;
-    for (; i < 8; i++)
-        if ((n[i] & 0x7F) != ' ')
-            return 0;
-    int t = k;
-    out[k++] = '.';
-    for (i = 8; i < 11 && (n[i] & 0x7F) != ' '; i++) {
-        int c = toupper(n[i] & 0x7F);
-        if (!valid_char(c))
-            return 0;
-        out[k++] = (char)c;
-    }
-    for (; i < 11; i++)
-        if ((n[i] & 0x7F) != ' ')
-            return 0;
-    if (k == t + 1)
-        k = t; /* no type: no dot */
-    out[k] = 0;
-    return 1;
-}
-
 static int has_wild(const uint8_t *n)
 {
     for (int i = 0; i < 11; i++)
@@ -485,7 +369,7 @@ static int match11(const uint8_t *pat, const uint8_t *name)
     return 1;
 }
 
-static int user_dir(int drv, int user, const char *cwd, char *out, size_t n)
+int user_dir(int drv, int user, const char *cwd, char *out, size_t n)
 {
     if (drv < 0 || drv > 15 || !cfg.drive[drv][0])
         return -1;
@@ -499,7 +383,7 @@ static int user_dir(int drv, int user, const char *cwd, char *out, size_t n)
     return 0;
 }
 
-static unsigned attr_get(const char *path)
+unsigned attr_get(const char *path)
 {
     uint8_t b = 0;
     if (getxattr(path, XATTR_NAME, &b, 1) != 1)
@@ -507,7 +391,7 @@ static unsigned attr_get(const char *path)
     return b & 0x3F;
 }
 
-static int attr_set(const char *path, unsigned bits)
+int attr_set(const char *path, unsigned bits)
 {
     uint8_t b = bits & 0x3F;
     if (!b) {
@@ -531,7 +415,7 @@ static uint8_t lrbc_get(const char *path)
     return b;
 }
 
-static int host_ro(const struct stat *st)
+int host_ro(const struct stat *st)
 {
     return !(st->st_mode & S_IWUSR);
 }
@@ -562,7 +446,68 @@ static int find_file(int drv, int user, const char *cwd, const uint8_t *n11, cha
         }
     }
     closedir(d);
+    char name[256];
+    if (found && cfg.drive_long[drv] && !dir_find_short(dir, n11, name) && name[0] != '.') {
+        snprintf(path, plen, "%s/%s", dir, name);
+        if (stat(path, &st) == 0 && S_ISREG(st.st_mode))
+            found = 0;
+    }
     return found;
+}
+
+/* ---- names that come back ------------------------------------------------ */
+
+/* WordStar and many others write a new file, rename the old one to .BAK or
+ * delete it, and give the new one the old name.  They only know the short
+ * name, so the long one would be lost.  As in Windows, it comes back if the
+ * short one does, in the same directory and within 15 seconds. */
+#define GONE_MS 15000
+#define NGONE 16
+static struct {
+    dev_t dev;
+    ino_t ino;
+    uint64_t at;
+    uint8_t n11[11];
+    char name[256];
+} gone[NGONE];
+
+/* The file NAME of DIR was deleted or has another name now */
+void name_gone(const char *dir, const char *name)
+{
+    uint8_t n11[11];
+    struct stat st;
+    if (fcb_name(name, n11) || name[0] == '.' || stat(dir, &st))
+        return;
+    int k = 0;
+    for (int i = 1; i < NGONE; i++)
+        if (gone[i].at < gone[k].at)
+            k = i;
+    gone[k].dev = st.st_dev;
+    gone[k].ino = st.st_ino;
+    gone[k].at = now_ms();
+    memcpy(gone[k].n11, n11, 11);
+    snprintf(gone[k].name, sizeof(gone[k].name), "%s", name);
+}
+
+/* NAME is going to be made in DIR: the long name for it, if one has just gone */
+static void name_back(const char *dir, char name[256])
+{
+    uint8_t n11[11];
+    struct stat st;
+    if (!host_to_11(name, n11) || stat(dir, &st))
+        return;
+    int k = -1;
+    for (int i = 0; i < NGONE; i++)
+        if (gone[i].at && now_ms() - gone[i].at < GONE_MS && gone[i].dev == st.st_dev && gone[i].ino == st.st_ino &&
+            !memcmp(gone[i].n11, n11, 11) && (k < 0 || gone[i].at > gone[k].at))
+            k = i;
+    if (k < 0)
+        return;
+    char path[PATH_MAX + 260];
+    snprintf(path, sizeof(path), "%s/%s", dir, gone[k].name);
+    if (lstat(path, &st) && errno == ENOENT)
+        snprintf(name, 256, "%s", gone[k].name);
+    gone[k].at = 0;
 }
 
 /* As find_file, plus global files (t2) under user 0. *guser gets the user
@@ -613,47 +558,34 @@ static int fent_cmp(const void *a, const void *b)
     return memcmp(x->name, y->name, 11);
 }
 
-/* All 8.3 files of one user area; appends to *v. */
+/* All files of one user area that programs with FCBs can see; appends to *v. */
 static void list_user(int drv, int user, const char *cwd, struct fent **v, int *n, int *cap)
 {
     char dir[PATH_MAX];
-    if (user_dir(drv, user, cwd, dir, sizeof(dir)))
+    struct dname *names;
+    int count = user_dir(drv, user, cwd, dir, sizeof(dir)) ? -1 : dir_names(dir, 1, &names);
+    if (count < 0)
         return;
-    DIR *d = opendir(dir);
-    if (!d)
-        return;
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        uint8_t n11[11];
-        if (!host_to_11(e->d_name, n11))
+    for (int i = 0; i < count; i++) {
+        const struct dname *x = &names[i];
+        if (x->hidden || !(x->fits || cfg.drive_long[drv]))
             continue;
         char p[PATH_MAX + 260];
-        snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
-        struct stat st;
-        if (stat(p, &st) || !S_ISREG(st.st_mode))
-            continue;
-        int dup = 0;
-        for (int i = 0; i < *n; i++)
-            if ((*v)[i].user == user && !memcmp((*v)[i].name, n11, 11))
-                dup = 1;
-        if (dup) {
-            logmsg(1, "%s: name clash with another case variant, hidden", p);
-            continue;
-        }
+        snprintf(p, sizeof(p), "%s/%s", dir, x->name);
         if (*n == *cap) {
             *cap = *cap ? *cap * 2 : 64;
             *v = realloc(*v, (size_t)*cap * sizeof(**v));
         }
         struct fent *f = &(*v)[(*n)++];
         f->user = (uint8_t)user;
-        memcpy(f->name, n11, 11);
-        uint64_t recs = ((uint64_t)st.st_size + 127) / 128;
+        memcpy(f->name, x->n11, 11);
+        uint64_t recs = ((uint64_t)x->st.st_size + 127) / 128;
         f->nrec = recs > MAXREC ? MAXREC : (uint32_t)recs;
-        f->lastbytes = st.st_size ? (uint8_t)(st.st_size % 128) : lrbc_get(p);
+        f->lastbytes = x->st.st_size ? (uint8_t)(x->st.st_size % 128) : lrbc_get(p);
         f->attr = attr_get(p);
-        f->ro = host_ro(&st);
+        f->ro = host_ro(&x->st);
     }
-    closedir(d);
+    dir_names_free(names, count);
 }
 
 static void name_attrs(uint8_t *n11, unsigned attr, int ro)
@@ -767,7 +699,7 @@ static struct handle *token_handle(const uint8_t *fcb)
     return &handles[i];
 }
 
-static void put_token(uint8_t *fcb, struct handle *h)
+void put_token(uint8_t *fcb, struct handle *h)
 {
     int i = (int)(h - handles);
     memset(fcb + F_D0, 0, 16);
@@ -785,7 +717,7 @@ static void put_token(uint8_t *fcb, struct handle *h)
 }
 
 /* mode byte as kept in the token: access (bits 0-1), deny (2-3), flags */
-static struct handle *handle_new(struct link *lk, struct session *s, const char *path, int drv, int user,
+struct handle *handle_new(struct link *lk, struct session *s, const char *path, int drv, int user,
                                  uint8_t modebyte, int check)
 {
     struct handle *h = NULL;
@@ -802,6 +734,7 @@ static struct handle *handle_new(struct link *lk, struct session *s, const char 
         }
         if (!h) {
             logmsg(0, "out of file handles");
+            errno = ENFILE;
             return NULL;
         }
         handle_close(h);
@@ -855,6 +788,7 @@ static struct handle *handle_new(struct link *lk, struct session *s, const char 
             if ((n.acc & o->deny) || (o->acc & n.deny)) {
                 logmsg(1, "%s: open refused, in use by link %d", path, o->link);
                 close(fd);
+                errno = EBUSY;
                 return NULL;
             }
         }
@@ -882,8 +816,9 @@ static int token_fits(const uint8_t *fcb, const char *path)
 }
 
 /* Look for the token's file in the directories under DIR.  LEFT limits how
- * many are read, because every other client waits meanwhile. */
-static int token_search(const uint8_t *fcb, const char *want, char *dir, size_t n, int depth, int *left)
+ * many are read, because every other client waits meanwhile.  Its name may be
+ * a calculated one, even where those aren't shown: LONGNAME opens all files. */
+static int token_search(const uint8_t *fcb, char *dir, size_t n, int depth, int *left)
 {
     DIR *d = depth > 16 || --*left < 0 ? NULL : opendir(dir);
     if (!d)
@@ -893,17 +828,28 @@ static int token_search(const uint8_t *fcb, const char *want, char *dir, size_t 
     int rc = -1;
     while (rc && (e = readdir(d))) {
         struct stat st;
-        if (e->d_name[0] == '.' || snprintf(dir + len, n - len, "/%s", e->d_name) >= (int)(n - len))
+        uint8_t n11[11];
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") ||
+            snprintf(dir + len, n - len, "/%s", e->d_name) >= (int)(n - len))
             continue;
-        if (!strcasecmp(e->d_name, want) && token_fits(fcb, dir))
+        fcb_name(e->d_name, n11);
+        if (match11(fcb + 1, n11) && token_fits(fcb, dir))
             rc = 0;
-        else if (e->d_type == DT_DIR || (e->d_type == DT_UNKNOWN && !lstat(dir, &st) && S_ISDIR(st.st_mode)))
-            rc = token_search(fcb, want, dir, n, depth + 1, left);
+        else if (e->d_name[0] != '.' && *left > 0 &&
+                 (e->d_type == DT_DIR || (e->d_type == DT_UNKNOWN && !lstat(dir, &st) && S_ISDIR(st.st_mode))))
+            rc = token_search(fcb, dir, n, depth + 1, left);
     }
     closedir(d);
     if (rc)
         dir[len] = 0;
     return rc;
+}
+
+/* The same in one directory only */
+static int token_in(const uint8_t *fcb, int drv, int user, const char *cwd, char *path, size_t n)
+{
+    int left = 1;
+    return user_dir(drv, user, cwd, path, n) ? -1 : token_search(fcb, path, n, 0, &left);
 }
 
 /* A requester may keep its old token and send it every time (a DOS client
@@ -923,7 +869,7 @@ static struct handle *byname_handle(struct link *lk, struct session *s, int drv,
 
 /* The handle for an open FCB: its token, or a reopen by name when the
  * token is stale (server restart, eviction). */
-static struct handle *fcb_handle(struct link *lk, struct session *s, uint8_t *fcb, int drv, int user, const char *cwd)
+struct handle *fcb_handle(struct link *lk, struct session *s, uint8_t *fcb, int drv, int user, const char *cwd)
 {
     struct handle *h = token_handle(fcb);
     if (h && h->drv == drv) {
@@ -940,16 +886,20 @@ static struct handle *fcb_handle(struct link *lk, struct session *s, uint8_t *fc
     char path[PATH_MAX];
     int guser;
     int gone = find_open(drv, user, cwd, fcb + 1, path, sizeof(path), &guser);
-    if (is_token && (gone || !token_fits(fcb, path)) && fcb[F_D0 + 12] != 1) {
+    int tuser = fcb[F_D0 + 6] & 0x1F;
+    if (is_token && (gone || !token_fits(fcb, path)) &&
+        (!token_in(fcb, drv, tuser, cwd, path, sizeof(path)) || !token_in(fcb, drv, tuser, "", path, sizeof(path)))) {
+        guser = tuser;
+        gone = 0;
+    } else if (is_token && (gone || !token_fits(fcb, path)) && fcb[F_D0 + 12] != 1) {
         /* not in a directory: don't take a namesake in the current one */
         gone = find_open(drv, user, "", fcb + 1, path, sizeof(path), &guser);
     } else if (is_token && (gone || !token_fits(fcb, path))) {
         /* opened in a directory (FATDIR) that isn't the current one now */
         int left = 10000;
-        char want[16];
         guser = 0;
         snprintf(path, sizeof(path), "%s", cfg.drive[drv]);
-        gone = name11_to_host(fcb + 1, want) ? token_search(fcb, want, path, sizeof(path), 0, &left) : -1;
+        gone = token_search(fcb, path, sizeof(path), 0, &left);
     }
     if (gone)
         return NULL;
@@ -989,7 +939,7 @@ static int rec_read(struct handle *h, uint32_t rec, uint8_t *buf)
     return 0;
 }
 
-static void clear_archive(struct handle *h)
+void clear_archive(struct handle *h)
 {
     unsigned a = attr_get(h->path);
     if (a & A_T3)
@@ -997,7 +947,7 @@ static void clear_archive(struct handle *h)
 }
 
 /* 8 if another owner's lock or open mode stops this open writing REC */
-static int write_blocked(struct handle *h, uint32_t rec)
+int write_blocked(struct handle *h, uint32_t rec)
 {
     for (int i = 0; i < NHANDLES; i++) {
         struct handle *o = &handles[i];
@@ -1113,20 +1063,7 @@ static int fifo_write(struct handle *h, const uint8_t *buf, int nowait)
 
 /* ---- request context ------------------------------------------------------ */
 
-struct rq {
-    struct link *lk;
-    struct session *s;
-    uint8_t *r;   /* reply being built (a copy of the request) */
-    uint8_t *fcb; /* r + M_FCB */
-    uint8_t *rec; /* record area of r */
-    const char *cwd; /* per-(link, oid, drv) relative subdir, "" = root */
-    int drv;      /* remote drive of the FCB, -1 if none */
-    int user;
-    int fn;
-    int load; /* T15: the open and reads of a file load */
-};
-
-static int drive_ok(int drv)
+int drive_ok(int drv)
 {
     return drv >= 0 && drv < 16 && cfg.drive[drv][0];
 }
@@ -1156,7 +1093,7 @@ static uint8_t open_mode(const uint8_t *fcb, int make)
 }
 
 /* T44/T45 sharing vector: DR DW DC DP | AR AW AC AP */
-static uint8_t share_mode(uint8_t v)
+uint8_t share_mode(uint8_t v)
 {
     uint8_t m = 0;
     if (v & 0x0B)
@@ -1235,7 +1172,7 @@ static int c_open(struct rq *q)
 static int c_make(struct rq *q)
 {
     uint8_t *fcb = q->fcb;
-    char dir[PATH_MAX], name[16], path[PATH_MAX + 20];
+    char dir[PATH_MAX - 300], name[256], path[PATH_MAX];
     if (!drive_ok(q->drv) || cfg.drive_ro[q->drv] || has_wild(fcb + 1))
         return 0xFF;
     if (!name11_to_host(fcb + 1, name) || user_dir(q->drv, q->user, q->cwd, dir, sizeof(dir)))
@@ -1245,6 +1182,7 @@ static int c_make(struct rq *q)
         return q->fn == 22 && (attr_get(tmp) & A_F1) ? c_open(q) : 0xFF;
     if (q->user)
         mkdir(dir, 0777);
+    name_back(dir, name);
     snprintf(path, sizeof(path), "%s/%s", dir, name);
     int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
     if (fd < 0) {
@@ -1286,6 +1224,10 @@ static int c_close(struct rq *q)
     int guser;
     if (drive_ok(q->drv) && !has_wild(fcb + 1) && find_open(q->drv, q->user, q->cwd, fcb + 1, path, sizeof(path), &guser) == 0)
         return 0;
+    guser = fcb[F_D0 + 6] & 0x1F;
+    if (drive_ok(q->drv) && fcb[F_D0] == TOKEN0 && fcb[F_D0 + 1] == TOKEN1 &&
+        (!token_in(fcb, q->drv, guser, q->cwd, path, sizeof(path)) || !token_in(fcb, q->drv, guser, "", path, sizeof(path))))
+        return 0;
     return 0xFF;
 }
 
@@ -1297,16 +1239,15 @@ static int c_delete(struct rq *q)
         return 0xFF;
     if (fcb[5] & 0x80)
         return 0; /* f5: XFCB-only delete, a no-op */
-    struct fent *v = NULL;
-    int n = 0, cap = 0, done = 0;
-    list_user(q->drv, q->user, q->cwd, &v, &n, &cap);
-    char dir[PATH_MAX];
-    user_dir(q->drv, q->user, q->cwd, dir, sizeof(dir));
+    char dir[PATH_MAX - 300];
+    struct dname *v;
+    int done = 0, n = user_dir(q->drv, q->user, q->cwd, dir, sizeof(dir)) ? -1 : dir_names(dir, 1, &v);
     for (int i = 0; i < n; i++) {
-        if (!match11(fcb + 1, v[i].name) || v[i].ro || (v[i].attr & A_F1))
-            continue;
         char path[PATH_MAX];
-        if (find_file(q->drv, q->user, q->cwd, v[i].name, path, sizeof(path)))
+        if (v[i].hidden || !(v[i].fits || cfg.drive_long[q->drv]) || !match11(fcb + 1, v[i].n11) || host_ro(&v[i].st))
+            continue;
+        snprintf(path, sizeof(path), "%s/%s", dir, v[i].name);
+        if (attr_get(path) & A_F1)
             continue;
         if (open_by_other(path, q->lk->id, q->s->key)) {
             logmsg(1, "%s: in use, not deleted", path);
@@ -1315,18 +1256,20 @@ static int c_delete(struct rq *q)
         close_own(path, q->lk->id, q->s->key);
         if (unlink(path) == 0) {
             done++;
+            name_gone(dir, v[i].name);
             logmsg(2, "deleted %s", path);
         } else
             logmsg(0, "%s: delete failed: %s", path, strerror(errno));
     }
-    free(v);
+    if (n >= 0)
+        dir_names_free(v, n);
     return done ? 0 : 0xFF;
 }
 
 static int c_rename(struct rq *q)
 {
     uint8_t *fcb = q->fcb;
-    char from[PATH_MAX], to[PATH_MAX + 20], dir[PATH_MAX], name[16], tmp[PATH_MAX];
+    char from[PATH_MAX], to[PATH_MAX], dir[PATH_MAX - 300], name[256], tmp[PATH_MAX];
     if (!drive_ok(q->drv) || cfg.drive_ro[q->drv] || has_wild(fcb + 1) || has_wild(fcb + 17))
         return 0xFF;
     if (find_file(q->drv, q->user, q->cwd, fcb + 1, from, sizeof(from)))
@@ -1336,8 +1279,15 @@ static int c_rename(struct rq *q)
     struct stat st;
     if (stat(from, &st) || host_ro(&st))
         return 0xFF;
-    if (find_file(q->drv, q->user, q->cwd, fcb + 17, tmp, sizeof(tmp)) == 0 && strcmp(tmp, from))
-        return 0xFF; /* new name exists */
+    const char *old = strrchr(from, '/') + 1;
+    uint8_t n11[11];
+    if (find_file(q->drv, q->user, q->cwd, fcb + 17, tmp, sizeof(tmp)) == 0) {
+        if (strcmp(tmp, from))
+            return 0xFF; /* new name exists */
+        if (!host_to_11(old, n11))
+            return 0; /* the short name that it has already */
+    }
+    name_back(dir, name);
     snprintf(to, sizeof(to), "%s/%s", dir, name);
     if (open_by_other(from, q->lk->id, q->s->key))
         return 0xFF;
@@ -1346,10 +1296,28 @@ static int c_rename(struct rq *q)
         logmsg(0, "rename %s -> %s failed: %s", from, to, strerror(errno));
         return 0xFF;
     }
+    name_gone(dir, old);
     unsigned a = attr_get(to);
     if (a & A_T3)
         attr_set(to, a & ~A_T3);
     return 0;
+}
+
+/* Sets the attributes (A_*), and t1 as the write permission.  A read-only
+ * file takes no xattr, so it has to be writable in between. */
+void set_read_only(const char *path, const struct stat *st, int ro, unsigned attr)
+{
+    mode_t m = st->st_mode & 07777;
+    if (ro)
+        m &= ~(mode_t)0222;
+    else
+        m |= S_IWUSR | ((m & S_IRGRP) ? S_IWGRP : 0);
+    if ((m & S_IWUSR) && m != (st->st_mode & 07777))
+        chmod(path, m);
+    if (attr != attr_get(path) && attr_set(path, attr))
+        logmsg(0, "%s: cannot store attributes: %s", path, strerror(errno));
+    if (!(m & S_IWUSR) && m != (st->st_mode & 07777))
+        chmod(path, m);
 }
 
 static int c_setattr(struct rq *q)
@@ -1763,7 +1731,7 @@ static void space_info(int drv, uint8_t *rec)
 struct dirid_ent {
     int used;
     int drv;
-    char rel[256];
+    char rel[REL_MAX];
 };
 
 static struct dirid_ent dirids[MAX_DIRIDS];
@@ -1804,7 +1772,7 @@ static const char *dirid_lookup(int drv, uint16_t id, const char *fallback)
     return NULL;
 }
 
-static void fat_mtime_dos(time_t t, uint16_t *ftime, uint16_t *fdate)
+void dos_time(time_t t, uint16_t *ftime, uint16_t *fdate)
 {
     struct tm tm;
     localtime_r(&t, &tm);
@@ -1834,7 +1802,8 @@ static uint8_t fat_entry_attr(const char *path, const struct stat *st)
     return da;
 }
 
-static int fat_find_child(const char *dir, const char *want, char *found, size_t flen)
+/* With SHORTS a calculated short name is found too */
+static int fat_find_child(const char *dir, const char *want, int shorts, char *found, size_t flen)
 {
     char full[PATH_MAX];
     struct stat st;
@@ -1861,6 +1830,12 @@ static int fat_find_child(const char *dir, const char *want, char *found, size_t
         }
     }
     closedir(d);
+    uint8_t n11[11];
+    if (rc && shorts && host_to_11(want, n11) && !dir_find_short(dir, n11, found)) {
+        snprintf(full, sizeof(full), "%s/%s", dir, found);
+        if (stat(full, &st) == 0 && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)))
+            rc = 0;
+    }
     return rc;
 }
 
@@ -1874,7 +1849,7 @@ static void fat_host_dir(int drv, const char *rel, char *out, size_t n)
 
 /* Is rel, relative to the drive root, in the directory of user 1-31
  * (user_dir)?  Those files are reached with the user number, not with a path. */
-static int is_user_area(const char *rel)
+int is_user_area(const char *rel)
 {
     char *end;
     if (rel[0] < '1' || rel[0] > '9')
@@ -1885,7 +1860,7 @@ static int is_user_area(const char *rel)
 
 static int fat_resolve_dir(int drv, const char *cwd, const char *in, char *out_rel, size_t outsz)
 {
-    char rel[256];
+    char rel[REL_MAX];
     const char *p = in;
     if (isalpha((unsigned char)p[0]) && p[1] == ':')
         p += 2;
@@ -1897,12 +1872,12 @@ static int fat_resolve_dir(int drv, const char *cwd, const char *in, char *out_r
         snprintf(rel, sizeof(rel), "%s", cwd ? cwd : "");
     }
     while (*p) {
-        char comp[64];
+        char comp[256];
         size_t k = 0;
         while (*p && *p != '\\' && *p != '/') {
-            if (k + 1 < sizeof(comp))
-                comp[k++] = *p;
-            p++;
+            if (k + 1 == sizeof(comp))
+                return -1;
+            comp[k++] = *p++;
         }
         comp[k] = 0;
         while (*p == '\\' || *p == '/')
@@ -1919,7 +1894,7 @@ static int fat_resolve_dir(int drv, const char *cwd, const char *in, char *out_r
         }
         char dir[PATH_MAX - 300], found[256], full[PATH_MAX];
         fat_host_dir(drv, rel, dir, sizeof(dir));
-        if (fat_find_child(dir, comp, found, sizeof(found)))
+        if (fat_find_child(dir, comp, 1, found, sizeof(found))) /* GETCWD returns short names */
             return -1;
         snprintf(full, sizeof(full), "%s/%s", dir, found);
         struct stat st;
@@ -1996,12 +1971,6 @@ struct fat_ent {
     uint32_t size;
 };
 
-static int fat_ent_cmp(const void *a, const void *b)
-{
-    const struct fat_ent *x = a, *y = b;
-    return memcmp(x->n11, y->n11, 11);
-}
-
 static int fat_dofind(int drv, const char *cwd, uint8_t *rec)
 {
     uint16_t start_idx = rec[0] | (rec[1] << 8);
@@ -2033,76 +2002,43 @@ static int fat_dofind(int drv, const char *cwd, uint8_t *rec)
 
     char dir[PATH_MAX];
     fat_host_dir(drv, rel, dir, sizeof(dir));
-    DIR *d = opendir(dir);
-    if (!d)
+    struct dname *names;
+    int count = dir_names(dir, 0, &names);
+    if (count < 0)
         return 0xFF;
-
-    struct fat_ent *v = NULL;
-    int n = 0, cap = 0;
-    int ndots = 0;
+    struct fat_ent *v = calloc((size_t)count + 2, sizeof(*v));
+    if (!v) {
+        dir_names_free(names, count);
+        return 0xFF;
+    }
+    int n = 0;
     if (rel[0]) {
         /* Subdirectories expose "." and ".." entries first */
         struct stat st;
-        cap = 16;
-        v = malloc((size_t)cap * sizeof(*v));
-        if (!v) {
-            closedir(d);
-            return 0xFF;
-        }
         uint16_t ft = 0, fd = 0x0021;
         if (stat(dir, &st) == 0)
-            fat_mtime_dos(st.st_mtime, &ft, &fd);
-        memset(v[0].n11, ' ', 11);
-        v[0].n11[0] = '.';
-        v[0].attr = 0x10;
-        v[0].ftime = ft;
-        v[0].fdate = fd;
-        v[0].size = 0;
-        memset(v[1].n11, ' ', 11);
-        v[1].n11[0] = '.';
-        v[1].n11[1] = '.';
-        v[1].attr = 0x10;
-        v[1].ftime = ft;
-        v[1].fdate = fd;
-        v[1].size = 0;
-        n = ndots = 2;
-    }
-
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        if (e->d_name[0] == '.')
-            continue; /* skip ., .., .TPCDOT, .TPCDOTDOT, host dotfiles */
-        uint8_t n11[11];
-        if (!host_to_11(e->d_name, n11))
-            continue;
-        char full[PATH_MAX + 260];
-        snprintf(full, sizeof(full), "%s/%s", dir, e->d_name);
-        struct stat st;
-        if (stat(full, &st) || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)))
-            continue;
-        int dup = 0;
-        for (int i = ndots; i < n; i++)
-            if (!memcmp(v[i].n11, n11, 11))
-                dup = 1;
-        if (dup)
-            continue;
-        if (n == cap) {
-            cap = cap ? cap * 2 : 64;
-            struct fat_ent *nv = realloc(v, (size_t)cap * sizeof(*v));
-            if (!nv)
-                break;
-            v = nv;
+            dos_time(st.st_mtime, &ft, &fd);
+        for (; n < 2; n++) {
+            memset(v[n].n11, ' ', 11);
+            memset(v[n].n11, '.', (size_t)n + 1);
+            v[n].attr = 0x10;
+            v[n].ftime = ft;
+            v[n].fdate = fd;
         }
-        struct fat_ent *fe = &v[n++];
-        memcpy(fe->n11, n11, 11);
-        fe->attr = fat_entry_attr(full, &st);
-        fat_mtime_dos(st.st_mtime, &fe->ftime, &fe->fdate);
-        fe->size = S_ISDIR(st.st_mode) ? 0 : (st.st_size > 0xFFFFFFFF ? 0xFFFFFFFF : (uint32_t)st.st_size);
     }
-    closedir(d);
-
-    if (n > ndots + 1)
-        qsort(v + ndots, (size_t)(n - ndots), sizeof(*v), fat_ent_cmp);
+    for (int i = 0; i < count; i++) {
+        const struct dname *x = &names[i];
+        if (x->hidden || x->name[0] == '.' || !(x->fits || cfg.drive_long[drv]))
+            continue; /* not .TPCDOT, .TPCDOTDOT and host dotfiles */
+        char full[PATH_MAX + 260];
+        snprintf(full, sizeof(full), "%s/%s", dir, x->name);
+        struct fat_ent *fe = &v[n++];
+        memcpy(fe->n11, x->n11, 11);
+        fe->attr = fat_entry_attr(full, &x->st);
+        dos_time(x->st.st_mtime, &fe->ftime, &fe->fdate);
+        fe->size = S_ISDIR(x->st.st_mode) ? 0 : (x->st.st_size > 0xFFFFFFFF ? 0xFFFFFFFF : (uint32_t)x->st.st_size);
+    }
+    dir_names_free(names, count);
 
     int rc = 0xFF;
     for (int i = start_idx; i < n; i++) {
@@ -2141,7 +2077,7 @@ static int fat_doattr(struct rq *q, int drv, const char *cwd)
     } else {
         if (!name11_to_host(rec, want))
             return 2;
-        if (fat_find_child(dir, want, found, sizeof(found)))
+        if (fat_find_child(dir, want, cfg.drive_long[drv], found, sizeof(found)))
             return 2;
         snprintf(full, sizeof(full), "%s/%s", dir, found);
         if (stat(full, &st))
@@ -2149,7 +2085,7 @@ static int fat_doattr(struct rq *q, int drv, const char *cwd)
     }
     if (q->r[M_DH] == 0) {
         uint16_t ft = 0, fd = 0x0021;
-        fat_mtime_dos(st.st_mtime, &ft, &fd);
+        dos_time(st.st_mtime, &ft, &fd);
         uint32_t sz = S_ISDIR(st.st_mode) ? 0 : (st.st_size > 0xFFFFFFFF ? 0xFFFFFFFF : (uint32_t)st.st_size);
         rec[13] = fat_entry_attr(full, &st);
         put_word(rec + 14, ft);
@@ -2162,13 +2098,6 @@ static int fat_doattr(struct rq *q, int drv, const char *cwd)
     if (cfg.drive_ro[drv] || S_ISDIR(st.st_mode))
         return 5;
     uint8_t nattr = rec[11] & 0x27;
-    mode_t m = st.st_mode & 07777;
-    if (nattr & 0x01)
-        m &= ~(mode_t)0222;
-    else
-        m |= S_IWUSR | ((m & S_IRGRP) ? S_IWGRP : 0);
-    if ((m & S_IWUSR) && m != (st.st_mode & 07777))
-        chmod(full, m);
     unsigned a = attr_get(full);
     a &= ~(unsigned)(0x04 | 0x08 | A_T3);
     if (nattr & 0x02)
@@ -2177,9 +2106,7 @@ static int fat_doattr(struct rq *q, int drv, const char *cwd)
         a |= 0x08;
     if (!(nattr & 0x20))
         a |= A_T3;
-    attr_set(full, a);
-    if (!(m & S_IWUSR) && m != (st.st_mode & 07777))
-        chmod(full, m);
+    set_read_only(full, &st, nattr & 0x01, a);
     return 0;
 }
 
@@ -2192,37 +2119,69 @@ static int fat_domvrn(struct rq *q, int drv, const char *cwd)
     src_in[63] = 0;
     memcpy(dst_in, q->rec + 64, 63);
     dst_in[63] = 0;
-    char sp_rel[256], sleaf[32], dp_rel[256], dleaf[32];
+    char sp_rel[REL_MAX], sleaf[32], dp_rel[REL_MAX], dleaf[256];
     int rc = fat_split_change(drv, cwd, src_in, sp_rel, sizeof(sp_rel), sleaf, sizeof(sleaf));
     if (rc)
         return rc;
     char sdir[PATH_MAX - 300], sfound[256], sfull[PATH_MAX];
     fat_host_dir(drv, sp_rel, sdir, sizeof(sdir));
-    if (fat_find_child(sdir, sleaf, sfound, sizeof(sfound)))
+    if (fat_find_child(sdir, sleaf, cfg.drive_long[drv], sfound, sizeof(sfound)))
         return 2;
     snprintf(sfull, sizeof(sfull), "%s/%s", sdir, sfound);
     rc = fat_split_change(drv, cwd, dst_in, dp_rel, sizeof(dp_rel), dleaf, sizeof(dleaf));
     if (rc)
         return rc;
     char ddir[PATH_MAX - 300], dfound[256], dfull[PATH_MAX];
+    uint8_t n11[11];
     fat_host_dir(drv, dp_rel, ddir, sizeof(ddir));
-    if (fat_find_child(ddir, dleaf, dfound, sizeof(dfound)) == 0) {
+    if (fat_find_child(ddir, dleaf, cfg.drive_long[drv], dfound, sizeof(dfound)) == 0) {
         char existing[PATH_MAX];
         snprintf(existing, sizeof(existing), "%s/%s", ddir, dfound);
         if (strcmp(existing, sfull) != 0)
             return 5;
+        if (!host_to_11(dfound, n11))
+            return 0; /* the short name that it has already */
     }
+    name_back(ddir, dleaf);
     snprintf(dfull, sizeof(dfull), "%s/%s", ddir, dleaf);
     if (open_by_other(sfull, q->lk->id, q->s->key))
         return 5;
     close_own(sfull, q->lk->id, q->s->key);
     if (rename(sfull, dfull))
         return 5;
+    path_moved(sfull, dfull);
+    name_gone(sdir, sfound);
+    return 0;
+}
+
+/* A directory as GETCWD returns it: \\LETTERS\\TH~71T37, with the short names of
+ * long ones.  -1 if it is too long. */
+int cwd_text(const char *rel, char sep, char out[CWD_MAX + 1])
+{
+    size_t k = 0;
+    while (*rel) {
+        char comp[256], name[16];
+        uint8_t n11[11];
+        size_t len = strcspn(rel, "/");
+        snprintf(comp, sizeof(comp), "%.*s", (int)len, rel);
+        rel += len + (rel[len] == '/');
+        fcb_name(comp, n11);
+        name11_to_host(n11, name);
+        if (k + 1 + strlen(name) > CWD_MAX)
+            return -1;
+        out[k++] = sep;
+        strcpy(out + k, name);
+        k += strlen(name);
+    }
+    if (!k)
+        out[k++] = sep;
+    out[k] = 0;
     return 0;
 }
 
 static int t_userfn(struct rq *q)
 {
+    char text[CWD_MAX + 1];
     uint8_t *r = q->r;
     uint8_t bl = r[M_BL];
     if ((r[M_FCD] & (FCD_RQFCB | FCD_RPREC)) == (FCD_RQFCB | FCD_RPREC))
@@ -2230,9 +2189,12 @@ static int t_userfn(struct rq *q)
     if (bl == 0) {
         if (!memcmp(q->rec, "FATDIR  ", 8))
             return FATDIR_BASE;
+        if (!memcmp(q->rec, "LONGNAME", 8))
+            return LONGNAME_BASE;
         return 0;
     }
-    if (bl < FATDIR_BASE || bl >= FATDIR_BASE + 8)
+    int ln = bl >= LONGNAME_BASE && bl < LONGNAME_BASE + LONGNAME_COUNT;
+    if (!ln && (bl < FATDIR_BASE || bl >= FATDIR_BASE + 8))
         return 0xFF;
     int sub = bl - FATDIR_BASE;
     int drv = ((r[M_CH] & 0xF0) == 0x10) ? (r[M_CH] & 0x0F) : (r[M_DL] & 0x0F);
@@ -2240,14 +2202,19 @@ static int t_userfn(struct rq *q)
         return 0xFF;
     uint16_t oid = r[M_OID] | (r[M_OID + 1] << 8);
     const char *cwd = cwd_get(q->lk->id, oid, r[M_OPR], drv);
+    if (ln) {
+        q->cwd = cwd;
+        return ln_call(q, bl - LONGNAME_BASE, drv);
+    }
 
     switch (sub) {
     case 0: { /* CHDIR; DH = 1: only for this process, the reply has DH = 2 */
         int own = r[M_DH] == 1;
-        char path[128], new_rel[256];
+        char path[128], new_rel[REL_MAX];
         memcpy(path, q->rec, 127);
         path[127] = 0;
-        if (fat_resolve_dir(drv, cwd, path, new_rel, sizeof(new_rel)) || is_user_area(new_rel))
+        if (fat_resolve_dir(drv, cwd, path, new_rel, sizeof(new_rel)) || is_user_area(new_rel) ||
+            cwd_text(new_rel, '/', text)) /* GETCWD can't cut it: programs go back there with CHDIR */
             return 0xFF;
         cwd_set(q->lk->id, oid, own ? r[M_OPR] : CWD_SHARED, drv, new_rel);
         if (own)
@@ -2255,18 +2222,9 @@ static int t_userfn(struct rq *q)
         return 0;
     }
     case 1: { /* GETCWD */
-        char out[64];
-        if (!cwd[0]) {
-            out[0] = '\\';
-            out[1] = 0;
-        } else {
-            size_t k = 0;
-            out[k++] = '\\';
-            for (const char *s = cwd; *s && k + 1 < sizeof(out); s++)
-                out[k++] = (*s == '/') ? '\\' : (char)toupper((unsigned char)*s);
-            out[k] = 0;
-        }
-        memcpy(q->rec, out, strlen(out) + 1);
+        if (cwd_text(cwd, '\\', text))
+            return 0xFF;
+        memcpy(q->rec, text, strlen(text) + 1);
         return 0;
     }
     case 2: /* PROBE; DH = 1 also returns the free space and the size in K */
@@ -2276,7 +2234,7 @@ static int t_userfn(struct rq *q)
     case 3: { /* MKDIR */
         if (cfg.drive_ro[drv])
             return 5;
-        char path[128], p_rel[256], leaf[32];
+        char path[128], p_rel[REL_MAX], leaf[32];
         memcpy(path, q->rec, 127);
         path[127] = 0;
         int rc = fat_split_change(drv, cwd, path, p_rel, sizeof(p_rel), leaf, sizeof(leaf));
@@ -2284,7 +2242,7 @@ static int t_userfn(struct rq *q)
             return rc;
         char pdir[PATH_MAX - 300], found[256], full[PATH_MAX];
         fat_host_dir(drv, p_rel, pdir, sizeof(pdir));
-        if (fat_find_child(pdir, leaf, found, sizeof(found)) == 0)
+        if (fat_find_child(pdir, leaf, cfg.drive_long[drv], found, sizeof(found)) == 0)
             return 5;
         snprintf(full, sizeof(full), "%s/%s", pdir, leaf);
         return mkdir(full, 0777) == 0 ? 0 : 5;
@@ -2292,7 +2250,7 @@ static int t_userfn(struct rq *q)
     case 4: { /* RMDIR */
         if (cfg.drive_ro[drv])
             return 5;
-        char path[128], p_rel[256], leaf[32];
+        char path[128], p_rel[REL_MAX], leaf[32];
         memcpy(path, q->rec, 127);
         path[127] = 0;
         int rc = fat_split_change(drv, cwd, path, p_rel, sizeof(p_rel), leaf, sizeof(leaf));
@@ -2300,7 +2258,7 @@ static int t_userfn(struct rq *q)
             return rc;
         char pdir[PATH_MAX - 300], found[256], full[PATH_MAX];
         fat_host_dir(drv, p_rel, pdir, sizeof(pdir));
-        if (fat_find_child(pdir, leaf, found, sizeof(found)))
+        if (fat_find_child(pdir, leaf, cfg.drive_long[drv], found, sizeof(found)))
             return 3;
         snprintf(full, sizeof(full), "%s/%s", pdir, found);
         struct stat st;

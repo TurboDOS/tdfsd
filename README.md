@@ -85,9 +85,25 @@ with Ethernet boot) are done.
   `MKDIR`, `RMDIR` and moving a file by its path don't reach the user areas
   either.
 * Host names that fit 8.3 appear in upper case and match without regard to
-  case; other names are hidden. A partial last record reads as padding with
+  case; other names are hidden, unless the drive has `long` (below). A partial last record reads as padding with
   ^Z, and COPY's exact byte count (C30 with f6) trims the host file to the
   true length.
+* **Long names for old programs.** With ` long` at the end of the line of a
+  drive, also together with ` ro`, every file has a name that fits an FCB:
+  `The quarterly report.txt` is shown as `TH~` and five letters or digits. It
+  is calculated from the long name alone, so it is the same at any time and on
+  any server. Nothing is stored. Two files with one short name are both hidden,
+  and a file whose own name is such a name wins from a long one. A program that saves by
+  deleting or renaming the file and making a new one gives the new one the long
+  name again, for 15 seconds after the old one has gone. It is off at first, because
+  `DIR *.*`, `COPY *.*` and `DELETE *.*` reach more files with it.
+* **Long names for new programs.** The module `LONGNAME` of T-function 41 has
+  files and directories by path, with their real names of up to 255
+  characters, on every drive and without a setting. TurboDOS-Zig uses it. See
+  docs/link-protocol.md.
+* The current directory has at most 63 characters, which is what GETCWD
+  (FATDIR function 1) can return. A directory with a long name has its short
+  one there on every drive. `CD` refuses a directory that doesn't fit.
 * t1 (read-only) is the host write permission. f1-f4, t2 (global) and t3
   (archived) are kept in the `user.turbodos.attr` xattr, the same format as
   emu2-cpm86, so the filesystem needs user xattrs (ext4, xfs, btrfs).
@@ -265,7 +281,7 @@ terminal or script, through tdfsd. The machine needs the module
 | `boot/bootser.asm` | boot loader (NASM) |
 | `turbodos/` | TASM sources of the PC modules (`CKTSER` serial, `CKTNE2` NE2000, `CKTVIO` virtio-net, `CKTW53` W5300 card, `ATTACH` remote console), `OSSLAVEQ` / `N` / `V` / `5` `.GEN` / `.PAR`, `OSMAST5` (example with its own disks) |
 | `scripts/` | `build-boot.sh`, `sysgen.sh`, `run-qemu.sh`, `tdattach` (a machine's console on Linux), `patch-w53.py` and `make-w53-zip.sh` (W5300 card) |
-| `tests/` | `test_link.py` (protocol), `test_fs.py` (file functions), `test_ether.py` (Ethernet transport, UDP and raw on `lo`), `peer.py` (Python requester), `qemu_smoke.py` (boot and restart), `qemu_gate.py` (phase 2 commands in QEMU), `qemu_gate3.py` (build in the slave, two slaves and a lock), `qemu_gate4.py` (printing, serial line), `qemu_gate5.py` (two slaves call each other with T-function 41), `qemu_gate6.py` (boot id, and a pause of tdfsd), `qemu_gate7.py` (ATTACH and tdattach), `qemu_gate8.py`, `qemu_gate9.py` (`DRVTBL`, with a RAM disk), `test_w53test.py`, `w53test.asm`, `w53echo.py`, `qemu-w5300/` (W5300 card), `test_route.py` (nodes and routing), `test_attach.py` (tdattach), `randtest.asm` / `locktest.asm` / `drvtst.asm` / `lsttest.asm` / `t41call.asm` / `delay.asm` (test programs, built with `build-cmd.sh`) |
+| `tests/` | `test_link.py` (protocol), `test_fs.py` (file functions), `test_ether.py` (Ethernet transport, UDP and raw on `lo`), `peer.py` (Python requester), `qemu_smoke.py` (boot and restart), `qemu_gate.py` (phase 2 commands in QEMU), `qemu_gate3.py` (build in the slave, two slaves and a lock), `qemu_gate4.py` (printing, serial line), `qemu_gate5.py` (two slaves call each other with T-function 41), `qemu_gate6.py` (boot id, and a pause of tdfsd), `qemu_gate7.py` (ATTACH and tdattach), `qemu_gate8.py`, `qemu_gate9.py` (`DRVTBL`, with a RAM disk), `qemu_gate10.py` (files with long names), `test_w53test.py`, `w53test.asm`, `w53echo.py`, `qemu-w5300/` (W5300 card), `test_route.py` (nodes and routing), `test_attach.py` (tdattach), `test_names.py` (long names and `LONGNAME`), `randtest.asm` / `locktest.asm` / `drvtst.asm` / `lsttest.asm` / `t41call.asm` / `delay.asm` (test programs, built with `build-cmd.sh`) |
 | `docs/link-protocol.md` | link protocol |
 | `docs/w5300.md`, `docs/w5300-agents.md` | the S-100 card with a W5300: guide for people, notes for agents |
 | `docs/attach.md` | ATTACH and tdattach: a machine's console on Linux |
