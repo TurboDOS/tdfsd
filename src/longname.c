@@ -53,6 +53,8 @@ enum {
 #define HEAD 96  /* bytes of a name in an entry, and of a file in READ and WRITE */
 #define DATA 32  /* where they are */
 #define FILE_LEN 25 /* a file: its name, user and token */
+#define DIR_USER 4  /* a listing: its number, the user and the inode */
+#define DIR_INO 5
 
 /* Flags of a request with a path */
 #define O_MAKE 0x01
@@ -76,6 +78,7 @@ struct ln_dir {
     struct ln_dir *next;
     uint32_t id;
     int user;
+    int root; /* where the directories of the user areas are */
     char *path;
     struct dname *v;
     int n;
@@ -384,6 +387,8 @@ static const uint8_t *short_in(const char *dir, const char *name, uint8_t n11[11
 static int ln_stat(struct rq *q, struct place *pl)
 {
     uint8_t n11[11];
+    if (is_area(pl) && S_ISDIR(pl->st.st_mode))
+        return ENOENT;
     if (!pl->name[0]) { /* a root directory, or a path that ends with . or .. */
         memset(q->rec, 0, 128);
         q->rec[8] = E_DIR;
@@ -403,46 +408,111 @@ static int by_name(const void *a, const void *b)
     return c ? c : strcmp(x->name, y->name);
 }
 
-/* A list of the directory as it is now.  NEXT looks up the rest. */
-static int ln_diropen(struct rq *q, struct place *pl)
+static int is_dir(const char *path, uint64_t ino)
 {
-    static uint32_t id;
-    char rel[REL_MAX];
-    struct ln_state *ln = q->s->ln;
-    int count = 0, rc = to_dir(pl, rel);
-    if (rc)
-        return rc;
+    struct stat st;
+    return !stat(path, &st) && S_ISDIR(st.st_mode) && (uint64_t)st.st_ino == ino;
+}
+
+/* A list of the directory PATH as it is now.  NEXT looks up the rest. */
+static int list_dir(struct ln_state *ln, int drv, const char *path, int user, uint32_t id)
+{
+    struct stat st;
+    int count = 0;
     for (struct ln_dir *d = ln->dirs; d; d = d->next)
         count++;
     if (count >= MAX_DIRS)
         return EMFILE;
     struct ln_dir *d = calloc(1, sizeof(*d));
-    if (!d || !(d->path = strdup(pl->path))) {
+    if (!d || !(d->path = strdup(path))) {
         free(d);
         return ENOMEM;
     }
     d->n = dir_names(d->path, 0, &d->v);
-    if (d->n < 0 && pl->user && errno == ENOENT)
+    if (d->n < 0 && user && errno == ENOENT)
         d->n = 0; /* a user without files */
     if (d->n < 0) {
-        rc = errno == EACCES ? EACCES : EIO;
+        int rc = errno == EACCES ? EACCES : EIO;
         d->n = 0;
         dir_free(d);
         return rc;
     }
     if (d->n)
         qsort(d->v, (size_t)d->n, sizeof(*d->v), by_name);
+    d->id = id;
+    d->user = user;
+    d->root = !user && !stat(path, &st) && is_dir(cfg.drive[drv], (uint64_t)st.st_ino);
+    d->next = ln->dirs;
+    ln->dirs = d;
+    return 0;
+}
+
+/* The reply is what NEXT and DIRCLOSE send back.  A new tdfsd finds the
+ * directory again by it. */
+static int ln_diropen(struct rq *q, struct place *pl)
+{
+    static uint32_t id;
+    char rel[REL_MAX];
+    int rc = to_dir(pl, rel);
+    if (rc)
+        return rc;
     if (!id && getrandom(&id, sizeof(id), GRND_NONBLOCK) < 0)
         id = (uint32_t)time(NULL); /* not one of before a restart */
     if (!++id)
         id = 1;
-    d->id = id;
-    d->user = pl->user;
-    d->next = ln->dirs;
-    ln->dirs = d;
+    if ((rc = list_dir(q->s->ln, pl->drv, pl->path, pl->user, id)))
+        return rc;
+    struct stat st;
     memset(q->rec, 0, 128);
     putn(q->rec, id, 4);
+    q->rec[DIR_USER] = (uint8_t)pl->user;
+    if (!stat(pl->path, &st))
+        putn(q->rec + DIR_INO, (uint64_t)st.st_ino, 8);
     return 0;
+}
+
+/* Look for it in the directory PATH and under it, in at most *LEFT directories */
+static int find_dir(char *path, size_t n, uint64_t ino, int depth, int *left)
+{
+    if (is_dir(path, ino))
+        return 0;
+    DIR *d = depth > 16 || --*left < 0 ? NULL : opendir(path);
+    if (!d)
+        return -1;
+    size_t len = strlen(path);
+    struct dirent *e;
+    int rc = -1;
+    while (rc && *left > 0 && (e = readdir(d))) {
+        struct stat st;
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || (e->d_type != DT_DIR && e->d_type != DT_UNKNOWN) ||
+            snprintf(path + len, n - len, "/%s", e->d_name) >= (int)(n - len))
+            continue;
+        if (!lstat(path, &st) && S_ISDIR(st.st_mode))
+            rc = find_dir(path, n, ino, depth + 1, left);
+    }
+    closedir(d);
+    if (rc)
+        path[len] = 0;
+    return rc;
+}
+
+/* After a restart of tdfsd: the same list again.  It is sorted by name, so
+ * NEXT goes on where it was. */
+static int dir_again(struct rq *q, int drv)
+{
+    char path[PATH_MAX];
+    int user = q->rec[DIR_USER], left = 10000;
+    uint64_t ino = getn(q->rec + DIR_INO, 8);
+    if (!getn(q->rec, 4) || user > 31 || user_dir(drv, user, q->cwd, path, sizeof(path)))
+        return EIO;
+    if (user ? ino && !is_dir(path, ino) : !is_dir(path, ino)) {
+        if (user)
+            return EIO;
+        snprintf(path, sizeof(path), "%s", cfg.drive[drv]);
+        if (find_dir(path, sizeof(path), ino, 0, &left))
+            return EIO;
+    }
+    return list_dir(q->s->ln, drv, path, user, (uint32_t)getn(q->rec, 4));
 }
 
 static struct ln_dir **dir_of(struct rq *q)
@@ -453,17 +523,21 @@ static struct ln_dir **dir_of(struct rq *q)
     return d;
 }
 
-static int ln_next(struct rq *q)
+static int ln_next(struct rq *q, int drv)
 {
     struct ln_dir *d = *dir_of(q);
-    uint64_t i = getn(q->rec + 4, 4);
-    if (!d)
-        return EIO; /* tdfsd has started again in between */
+    uint64_t i = getn(q->rec + 28, 4);
+    if (!d) {
+        int rc = dir_again(q, drv);
+        if (rc)
+            return rc;
+        d = q->s->ln->dirs;
+    }
     for (; i < (uint64_t)d->n; i++) {
         const struct dname *x = &d->v[i];
         struct stat st;
         char path[PATH_MAX];
-        if (dir_stat(d->path, x->name, &st) || (d->user && S_ISDIR(st.st_mode)))
+        if (dir_stat(d->path, x->name, &st) || (S_ISDIR(st.st_mode) && (d->user || (d->root && is_user_area(x->name)))))
             continue;
         uint8_t n11[11];
         const uint8_t *n = x->hidden ? NULL : x->n11;
@@ -931,7 +1005,7 @@ int ln_call(struct rq *q, int fn, int drv)
     case LN_PUT:
         return ln_put(q);
     case LN_NEXT:
-        return ln_next(q);
+        return ln_next(q, drv);
     case LN_DIRCLOSE:
         d = dir_of(q);
         if (*d) {

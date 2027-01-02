@@ -290,9 +290,9 @@ directions. AL is 0, an error number of Linux, or:
 |---|---|---|---|
 | 0 | PUT | [0-1] offset in the text, [2] length, [4...] up to 124 bytes of it | |
 | 1 | OPEN | path | [0-25] file, attributes; [32-39] size |
-| 2 | DIROPEN | path | [0-3] number of the listing |
-| 3 | NEXT | [0-3] number, [4-7] index, 0 at first | entry, [28-31] next index |
-| 4 | DIRCLOSE | [0-3] number | |
+| 2 | DIROPEN | path | [0-24] listing |
+| 3 | NEXT | [0-24] listing, [28-31] index, 0 at first | entry, [28-31] next index |
+| 4 | DIRCLOSE | [0-24] listing | |
 | 5 | STAT | path | entry |
 | 6 | STATH | file | entry of an open file |
 | 7 | NAME | [0-1] offset | 128 bytes more of the last name or path that was sent |
@@ -313,8 +313,9 @@ area of the new name (RENAME), [4] sharing: the modes of an FCB, [5] flags, [16.
 text. What is before them goes ahead with PUT. A path has at most 1,023 bytes. It is UTF-8,
 with `/`, `.` and `..`, and begins in the current directory of the process, or
 with `/` in the root. Periods and spaces at the end of a name don't count.
-User areas 1 to 31 have no directories. Flags: 1 make the file if
-it isn't there, 2 it may not be there, 4 empty it, 8 don't look for a Global file of user 0.
+User areas 1 to 31 have no directories, and their own directories in the root are neither listed
+nor found. Flags: 1 make the file if it isn't there, 2 it may not be there, 4 empty it, 8 don't look
+for a Global file of user 0.
 
 **How a name is found:** as it is written, then without regard to capitals (two matches are
 error 76), then as a short name. A new name is stored as it was typed.
@@ -333,7 +334,9 @@ FIFO, 80h f2 (a sub-directory of TurboDOS/PC).
 **A change:** [6] which count: 1 attributes, 2 last change, 8 last access; [7] attributes; [8-9] and
 [10-11] date and time of the last change; [12-13] date of the last access.
 
-A listing is made by DIROPEN and doesn't change. A process can have 16 of them, and they end
+A listing is made by DIROPEN and doesn't change. What the requester sends back for it holds its
+number, the user area and the inode of the directory, so a tdfsd that has started again makes the
+same list, in the order of the names, and goes on at the index. A process can have 16 of them, and they end
 with the process. RENAME never replaces a file. A file that only the same process has
 open can be renamed, and stays open. An open file can't be deleted.
 

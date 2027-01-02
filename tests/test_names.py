@@ -160,9 +160,9 @@ class NamesTest(unittest.TestCase):
         al, rec = self.path(DIROPEN, path, **kw)
         if al:
             return al
-        num, i, out = rec[:4], 0, []
+        num, i, out = rec[:25], 0, []
         while True:
-            al, rec = self.ln(NEXT, num + struct.pack("<I", i))
+            al, rec = self.ln(NEXT, num + struct.pack("<3xI", i))
             if al:
                 self.assertEqual(al, END)
                 self.assertEqual(self.ln(DIRCLOSE, num)[0], 0)
@@ -300,6 +300,33 @@ class NamesTest(unittest.TestCase):
         self.assertEqual(self.close(h), 0)
         self.assertEqual(self.path(DELETE, f"/Deep down/{LONG}")[0], 0)
 
+    def test_listing_after_a_restart(self):
+        for i in range(30):
+            self.host(f"a/b/File {i:02}")
+        self.host("3/Of user 3")
+        for path, user, want in (("/a/b", 0, self.files("a/b")), ("/", 3, ["Of user 3"]), ("/", 0, ["a"])):
+            al, rec = self.path(DIROPEN, path, user=user)
+            self.assertEqual(al, 0)
+            num, i, names = rec[:25] + bytes(3), bytes(4), []
+            while not al:
+                if len(names) in (0, 12):
+                    self.stop()
+                    self.start()
+                al, rec = self.ln(NEXT, num + i)
+                names.append(self.rest(rec))
+                i = rec[28:32]
+            self.assertEqual((al, names[:-1]), (END, want))
+        self.assertEqual(self.path(DIROPEN, "/a/b")[0], 0)
+        rec = self.path(DIROPEN, "/a/b")[1]
+        self.stop()
+        os.rename(os.path.join(self.a, "a/b"), os.path.join(self.a, "moved"))
+        self.start()
+        self.assertEqual(self.ln(NEXT, rec[:25] + bytes(7))[0], 0)
+        self.stop()
+        os.rename(os.path.join(self.a, "moved"), self.a + "-gone")
+        self.start()
+        self.assertEqual(self.ln(NEXT, rec[:25] + bytes(7))[0], 5)
+
     # ---- LONGNAME -------------------------------------------------------
 
     def test_lookup(self):
@@ -348,7 +375,7 @@ class NamesTest(unittest.TestCase):
         text = b"/" + b"n" * 200
         self.assertEqual(self.ln(STAT, struct.pack("<H14x", len(text)) + text[-112:])[0], AGAIN)
         self.assertEqual(self.ln(PUT, struct.pack("<HBx", 124, 5) + b"12345")[0], AGAIN)
-        self.assertEqual(self.ln(NEXT, b"\1\2\3\4")[0], 5)
+        self.assertEqual(self.ln(NEXT, b"\1\2\3\4" + bytes(21))[0], 5)
 
     def test_open_make_read_write(self):
         h = self.open("/New file.txt", RW, MAKE | NEW)
@@ -458,7 +485,10 @@ class NamesTest(unittest.TestCase):
         self.assertEqual(self.files("3"), ["My own file"])
         self.assertEqual([e.name for e in self.list("/", user=3)], ["My own file"])
         self.assertEqual(self.list("/", user=4), [])
-        self.assertEqual([e.name for e in self.list("/")], ["3"])
+        self.host("Dir/3/x")
+        self.assertEqual([e.name for e in self.list("/")], ["Dir"])     # no directories of user areas
+        self.assertEqual([e.name for e in self.list("/Dir")], ["3"])
+        self.assertEqual(self.stat("/3"), NOENT)
         self.assertEqual(self.stat("/3/My own file"), ACCES)
         self.assertEqual(self.list("/3"), ACCES)
         self.assertEqual(self.path(CHDIR, "/3")[0], ACCES)
@@ -492,7 +522,7 @@ class NamesTest(unittest.TestCase):
     def test_directory_changes_while_it_is_read(self):
         for i in range(5):
             self.host(f"Entry {i}")
-        num = self.path(DIROPEN, "/")[1][:4]
+        num = self.path(DIROPEN, "/")[1][:25] + bytes(3)
         al, rec = self.ln(NEXT, num + bytes(4))
         self.assertEqual(self.rest(rec), "Entry 0")
         self.assertEqual(self.ln(NEXT, num + bytes(4))[1][:32], rec[:32])   # the same again
